@@ -1,0 +1,29 @@
+[package]
+name = "rustrum"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# GUI framework (includes egui + wgpu backend)
+eframe = "0.31"
+egui_plot = "0.31"
+
+# FFT (complex-to-complex for IQ data)
+rustfft = "6"
+
+# Thread-safe channels (worker <-> UI)
+crossbeam-channel = "0.5"
+
+# File dialog
+rfd = "0.15"
+
+# SigMF metadata parsing
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Numeric types
+num-complex = "0.4"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"

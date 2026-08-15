@@ -374,6 +374,7 @@ mod tests {
                             center_freq: 915_000_000.0,
                             psd: Some(TraceVisibility::default()),
                             power: true,
+                            detect: None,
                         },
                         &mut markers,
                     );

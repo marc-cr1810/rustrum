@@ -6,9 +6,21 @@ use crate::colormap::{self, Colormap};
 use crate::dsp::fft::fitted_fft_size;
 use crate::ui::markers::MarkerState;
 use crate::ui::toolbar::{self, ToolbarState};
-use crate::ui::waterfall::{DisplayOptions, WaterfallState};
+use crate::dsp::detect::DetectSettings;
+use crate::ui::waterfall::{DetectView, DisplayOptions, WaterfallState};
 use crate::ui::theme;
 use crate::worker::{PlaybackCommand, WorkerHandle, WorkerResult};
+
+/// One row of the signals panel, already in the units shown on the axes.
+struct SignalRow {
+    title: String,
+    detail: String,
+    /// Something the reader should know about this detection, if anything.
+    note: Option<String>,
+    /// Band and time extent, for zooming to it.
+    band: (f32, f32),
+    span: (f32, f32),
+}
 
 /// Top-level application state.
 pub struct RustrumApp {
@@ -23,6 +35,10 @@ pub struct RustrumApp {
 
     /// Markers and the region being measured.
     markers: MarkerState,
+
+    /// How hard the detector looks, and which channel is picked out.
+    detect_settings: DetectSettings,
+    selected_signal: Option<usize>,
 
     /// Active colormap instance.
     colormap: Box<dyn Colormap>,
@@ -62,6 +78,8 @@ impl RustrumApp {
             toolbar: ToolbarState::default(),
             waterfall: WaterfallState::new(),
             markers: MarkerState::default(),
+            detect_settings: DetectSettings::default(),
+            selected_signal: None,
             colormap: colormap::default_colormap(),
             sample_rate: 2_400_000.0,
             center_freq: 915_000_000.0,
@@ -110,6 +128,7 @@ impl RustrumApp {
         self.parse_toolbar_values();
         self.fit_fft_size_to_file(&path);
         self.markers.clear();
+        self.selected_signal = None;
         self.start_processing(path);
     }
 
@@ -188,6 +207,75 @@ impl RustrumApp {
             egui::FontId::proportional(22.0),
             egui::Color32::from_rgb(225, 232, 250),
         );
+    }
+
+    /// One display row per detected channel, in the units on the axes, plus
+    /// how many frames were skipped as transients.
+    fn signal_rows(&mut self, sample_rate: f64, center_freq: f64) -> (Vec<SignalRow>, usize) {
+        let seconds = self.waterfall.total_seconds(sample_rate);
+        let width = self.waterfall.render_width();
+        let settings = self.detect_settings;
+        let detections = self.waterfall.detections(width, &settings);
+        let brief = detections.brief_detections;
+
+        let rows = detections
+            .channels
+            .iter()
+            .map(|c| {
+                let center = center_freq + ((c.band_lo + c.band_hi) as f64 * 0.5 - 0.5) * sample_rate;
+                let bandwidth = (c.band_hi - c.band_lo) as f64 * sample_rate;
+                let title = format!(
+                    "{}  {}",
+                    theme::format_frequency(center),
+                    theme::format_frequency(bandwidth),
+                );
+
+                let detail = if c.continuous {
+                    format!("continuous · snr {:.0} dB", c.snr_db)
+                } else {
+                    let each = theme::format_time(c.mean_burst_x as f64 * seconds);
+                    match c.interval_x {
+                        Some(interval) => format!(
+                            "{} bursts · {} each\nevery {} · {:.0}% duty",
+                            c.burst_count,
+                            each,
+                            theme::format_time(interval as f64 * seconds),
+                            c.duty * 100.0,
+                        ),
+                        None => format!(
+                            "{} burst{} · {} each · snr {:.0} dB",
+                            c.burst_count,
+                            if c.burst_count == 1 { "" } else { "s" },
+                            each,
+                            c.snr_db,
+                        ),
+                    }
+                };
+
+                // A box its contents barely fill is the wrong shape for them:
+                // a sweep or a hopper rather than a channel.
+                let note = if c.spans_view {
+                    Some("spans the view — keying transient?".to_string())
+                } else if c.min_fill < 0.35 && !c.continuous {
+                    Some(format!("fills {:.0}% of its box — sweeping?", c.min_fill * 100.0))
+                } else {
+                    None
+                };
+
+                let span = c.bursts.iter().fold((1.0_f32, 0.0_f32), |(lo, hi), b| {
+                    (lo.min(b.x0), hi.max(b.x1))
+                });
+
+                SignalRow {
+                    title,
+                    detail,
+                    note,
+                    band: (c.band_lo, c.band_hi),
+                    span,
+                }
+            })
+            .collect();
+        (rows, brief)
     }
 
     /// Parse numeric values from toolbar text fields.
@@ -299,8 +387,12 @@ impl eframe::App for RustrumApp {
             if key(egui::Key::T) {
                 self.toolbar.power_visible = !self.toolbar.power_visible;
             }
+            if key(egui::Key::D) {
+                self.toolbar.signals_visible = !self.toolbar.signals_visible;
+            }
             if key(egui::Key::Escape) || key(egui::Key::Delete) {
                 self.markers.clear();
+                self.selected_signal = None;
             }
             // Zoom to the measured region, which is usually what you selected
             // it to look at.
@@ -315,6 +407,119 @@ impl eframe::App for RustrumApp {
         let mut wants_open_file = false;
         let mut wants_dsp_change = false;
         let mut wants_colormap_change = false;
+
+        // ── Signals panel ────────────────────────────────────────────
+        // Built from an owned snapshot so the panel can adjust the settings
+        // and the selection while it draws, without holding the display's
+        // cache open across the closure.
+        if self.toolbar.signals_visible {
+            let (rows, brief) = self.signal_rows(self.sample_rate, self.center_freq);
+            let mut clicked = None;
+
+            egui::SidePanel::right("signals")
+                .min_width(196.0)
+                .default_width(212.0)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.strong("Signals");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(match rows.len() {
+                                    0 => "none".to_string(),
+                                    1 => "1 channel".to_string(),
+                                    n => format!("{n} channels"),
+                                })
+                                .weak(),
+                            );
+                        });
+                    });
+                    ui.separator();
+
+                    let settings = &mut self.detect_settings;
+                    ui.add(
+                        egui::Slider::new(&mut settings.threshold_db, 3.0..=30.0)
+                            .text("above floor")
+                            .suffix(" dB"),
+                    )
+                    .on_hover_text("How far a cell must stand above its bin's noise floor");
+                    ui.add(
+                        egui::Slider::new(&mut settings.bridge_frames, 0..=20).text("bridge"),
+                    )
+                    .on_hover_text("Frames of silence bridged before a burst counts as ended");
+                    ui.add(
+                        egui::Slider::new(&mut settings.min_cells, 4..=400)
+                            .logarithmic(true)
+                            .text("min area"),
+                    )
+                    .on_hover_text("Smallest detection kept, in cells");
+                    ui.add(egui::Slider::new(&mut settings.min_frames, 1..=64).text("min frames"))
+                        .on_hover_text(
+                            "Shortest detection kept. Keying a transmitter puts a broadband \
+                             click into the capture; only its length tells it from a signal.",
+                        );
+
+                    ui.separator();
+                    if rows.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Nothing stands above the floor here. Lower the threshold, or zoom to where the signal is.")
+                                .weak()
+                                .size(11.0),
+                        );
+                        return;
+                    }
+
+                    if brief > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{brief} detections too brief to list"
+                            ))
+                            .size(10.0)
+                            .weak(),
+                        );
+                        ui.add_space(2.0);
+                    }
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (i, row) in rows.iter().enumerate() {
+                            let selected = self.selected_signal == Some(i);
+                            let text = egui::RichText::new(format!("{}\n{}", row.title, row.detail))
+                                .monospace()
+                                .size(11.0);
+                            if ui.add(egui::SelectableLabel::new(selected, text)).clicked() {
+                                clicked = Some(i);
+                            }
+                            if let Some(note) = &row.note {
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(10.0)
+                                        .color(egui::Color32::from_rgb(232, 163, 61)),
+                                );
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+                });
+
+            if let Some(i) = clicked {
+                // Clicking the selected row again lets go of it.
+                if self.selected_signal == Some(i) {
+                    self.selected_signal = None;
+                } else {
+                    self.selected_signal = Some(i);
+                    let row = &rows[i];
+                    let margin = (row.band.1 - row.band.0).max(1e-5) * 0.6;
+                    let time_margin = (row.span.1 - row.span.0).max(1e-5) * 0.1;
+                    self.waterfall.zoom_to(
+                        row.span.0 - time_margin,
+                        row.span.1 + time_margin,
+                        row.band.0 - margin,
+                        row.band.1 + margin,
+                    );
+                }
+            }
+        }
 
         // ── Top toolbar ──────────────────────────────────────────────
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -392,6 +597,10 @@ impl eframe::App for RustrumApp {
                         center_freq,
                         psd: self.toolbar.psd_visible.then_some(self.toolbar.traces),
                         power: self.toolbar.power_visible,
+                        detect: self.toolbar.signals_visible.then_some(DetectView {
+                            settings: self.detect_settings,
+                            selected: self.selected_signal,
+                        }),
                     },
                     &mut self.markers,
                 );
@@ -546,6 +755,7 @@ mod tests {
                             center_freq: 915e6,
                             psd: None,
                             power: false,
+                            detect: None,
                         },
                         &mut markers,
                     );

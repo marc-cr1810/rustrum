@@ -486,6 +486,7 @@ mod tests {
                             center_freq: 915_000_000.0,
                             psd: None,
                             power: false,
+                            detect: None,
                         },
                         markers,
                     );

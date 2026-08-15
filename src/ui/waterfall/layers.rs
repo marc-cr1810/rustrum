@@ -6,6 +6,8 @@
 //! slice. [`TimeSource`] is the common view of them, so the renderer and the
 //! measurements never have to care which one they are looking at.
 
+use crate::dsp::detect::DetectSettings;
+
 use super::WaterfallState;
 
 /// Stop shrinking the time axis once a pyramid level gets this short.
@@ -160,6 +162,59 @@ impl PowerTrace {
     pub fn is_empty(&self) -> bool {
         self.db.is_empty()
     }
+}
+
+/// One signal the detector found, in data coordinates: fractions of the file
+/// along time and of the spectrum along frequency.
+pub struct DetectedChannel {
+    pub band_lo: f32,
+    pub band_hi: f32,
+    pub bursts: Vec<DetectedBurst>,
+    pub burst_count: usize,
+    pub snr_db: f32,
+    /// Fraction of the visible span the bursts occupy.
+    pub duty: f32,
+    /// Mean burst length, as a fraction of the file.
+    pub mean_burst_x: f32,
+    /// Median spacing between burst starts, once there are enough to mean
+    /// something.
+    pub interval_x: Option<f32>,
+    /// On throughout: a carrier or leakage rather than traffic.
+    pub continuous: bool,
+    /// Covers the whole span on screen — usually the broadband step made by
+    /// something else keying on and off.
+    pub spans_view: bool,
+    /// How much of its bounding box the weakest-shaped burst actually fills.
+    /// Well under 1 means the box is the wrong shape for what is inside it.
+    pub min_fill: f32,
+}
+
+/// One keying of a channel.
+pub struct DetectedBurst {
+    pub x0: f32,
+    pub x1: f32,
+    pub band_lo: f32,
+    pub band_hi: f32,
+}
+
+/// What the detector found in the visible region, strongest first.
+#[derive(Default)]
+pub struct Detections {
+    pub channels: Vec<DetectedChannel>,
+    /// Detections dropped for being shorter than the duration floor.
+    pub brief_detections: usize,
+}
+
+/// What the cached detections were computed from.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct DetectKey {
+    view: [f32; 4],
+    out_w: usize,
+    epoch: u64,
+    threshold_db: u32,
+    bridge_frames: usize,
+    min_cells: usize,
+    min_frames: usize,
 }
 
 /// What the cached traces were computed from.
@@ -564,6 +619,91 @@ impl WaterfallState {
         trace
     }
 
+    /// Signals found in the visible region, in data coordinates.
+    ///
+    /// Detection runs on the layer the image is drawn from, so it sees what
+    /// you see: zoomed out, bursts shorter than a column have already been
+    /// averaged into it, and zooming in finds them. That also bounds the cost,
+    /// since the pyramid keeps the grid to roughly a column per pixel.
+    pub fn detections(&mut self, out_w: usize, settings: &DetectSettings) -> &Detections {
+        let key = DetectKey {
+            view: [self.view_x_start, self.view_x_end, self.view_y_start, self.view_y_end],
+            out_w,
+            epoch: self.data_epoch,
+            threshold_db: settings.threshold_db.to_bits(),
+            bridge_frames: settings.bridge_frames,
+            min_cells: settings.min_cells,
+            min_frames: settings.min_frames,
+        };
+        if self.detect_cache.as_ref().map(|(k, _)| *k) != Some(key) {
+            let found = self.compute_detections(out_w, settings);
+            self.detect_cache = Some((key, found));
+        }
+        &self.detect_cache.as_ref().expect("just populated").1
+    }
+
+    fn compute_detections(&self, out_w: usize, settings: &DetectSettings) -> Detections {
+        let mut out = Detections::default();
+        if !self.has_data() || out_w == 0 {
+            return out;
+        }
+        let src = self.pick_time_source(out_w);
+        let (b0, b1) = self.visible_bins(&src);
+        let (f0, f1) = self.visible_frames(&src);
+        if f1 <= f0 || b1 <= b0 {
+            return out;
+        }
+
+        // The detector wants a contiguous grid, and the visible region is a
+        // window into a larger one.
+        let (frames, bins) = (f1 - f0, b1 - b0);
+        let mut grid = Vec::with_capacity(frames * bins);
+        for f in f0..f1 {
+            grid.extend_from_slice(&src.row(f)[b0..b1]);
+        }
+
+        let x_of = |frame: usize| src.frac_start + (f0 + frame) as f32 * src.frac_per_frame;
+        let band_of = |bin: usize| src.band_of_bin((b0 + bin) as f32);
+
+        let started = std::time::Instant::now();
+        let found = crate::dsp::detect::detect(&grid, frames, bins, settings);
+        log::debug!(
+            "detected {} channels in {}x{} cells in {:?}",
+            found.channels.len(),
+            frames,
+            bins,
+            started.elapsed(),
+        );
+        out.brief_detections = found.brief_detections;
+        out.channels = found
+            .channels
+            .into_iter()
+            .map(|c| DetectedChannel {
+                band_lo: band_of(c.bin0),
+                band_hi: band_of(c.bin1),
+                bursts: c
+                    .bursts
+                    .iter()
+                    .map(|b| DetectedBurst {
+                        x0: x_of(b.frame0),
+                        x1: x_of(b.frame1),
+                        band_lo: band_of(b.bin0),
+                        band_hi: band_of(b.bin1),
+                    })
+                    .collect(),
+                burst_count: c.bursts.len(),
+                snr_db: c.snr_db(),
+                duty: c.duty,
+                mean_burst_x: c.mean_burst_frames() * src.frac_per_frame,
+                interval_x: c.interval_frames.map(|f| f * src.frac_per_frame),
+                continuous: c.continuous,
+                spans_view: c.spans_view,
+                min_fill: c.min_fill(),
+            })
+            .collect();
+        out
+    }
+
     /// The single spectrum at a point in the file, over the same bins and band
     /// as [`Self::traces`].
     pub fn cursor_trace(&self, x: f32, out_w: usize) -> Vec<f32> {
@@ -674,6 +814,64 @@ mod tests {
         w.view_x_start = 0.0;
         w.view_x_end = 1.0;
         assert!(w.pick_time_source(1000).frames <= num_frames);
+    }
+
+    #[test]
+    fn detections_come_back_in_data_coordinates() {
+        // Four bursts in bins 32..48 of 128, ten frames long, every hundred.
+        let bins = 128;
+        let frames = 400;
+        let rows: Vec<Vec<f32>> = (0..frames)
+            .map(|f| {
+                let on = f % 100 < 10;
+                (0..bins)
+                    .map(|b| if on && (32..48).contains(&b) { -20.0 } else { -90.0 })
+                    .collect()
+            })
+            .collect();
+
+        let mut w = WaterfallState::new();
+        w.load_frames(Spectrogram::from_rows(rows), TEST_HOP);
+
+        let found = w.detections(400, &DetectSettings::default());
+        assert_eq!(found.channels.len(), 1, "expected one channel");
+        let channel = &found.channels[0];
+        assert_eq!(channel.burst_count, 4);
+        assert!(!channel.continuous);
+
+        // Grid coordinates have to come back as fractions of the spectrum and
+        // of the file, or the boxes would be drawn somewhere else entirely.
+        assert!((channel.band_lo - 32.0 / 128.0).abs() < 0.01, "lo {}", channel.band_lo);
+        assert!((channel.band_hi - 48.0 / 128.0).abs() < 0.01, "hi {}", channel.band_hi);
+        assert!((channel.mean_burst_x - 10.0 / 400.0).abs() < 0.005);
+        assert_eq!(channel.interval_x.map(|x| (x * 400.0).round()), Some(100.0));
+        assert!((channel.duty - 0.1).abs() < 0.02, "duty {}", channel.duty);
+
+        let first = &channel.bursts[0];
+        assert!(first.x0 < 0.01 && (first.x1 - 10.0 / 400.0).abs() < 0.01);
+        assert!((first.band_lo - 32.0 / 128.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn detections_follow_the_view() {
+        // Zoomed onto the quiet half, there is nothing to find — the detector
+        // only ever describes what is on screen.
+        let bins = 64;
+        let rows: Vec<Vec<f32>> = (0..200)
+            .map(|f| {
+                (0..bins)
+                    .map(|b| if f < 40 && (10..20).contains(&b) { -20.0 } else { -90.0 })
+                    .collect()
+            })
+            .collect();
+
+        let mut w = WaterfallState::new();
+        w.load_frames(Spectrogram::from_rows(rows), TEST_HOP);
+        assert_eq!(w.detections(200, &DetectSettings::default()).channels.len(), 1);
+
+        w.view_x_start = 0.5;
+        w.view_x_end = 1.0;
+        assert!(w.detections(200, &DetectSettings::default()).channels.is_empty());
     }
 
     #[test]

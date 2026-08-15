@@ -20,6 +20,11 @@ Built on [egui]/wgpu with [rustfft]; no SDR hardware or network access involved.
   and cursor traces over the visible time range.
 - **Power-vs-time strip** below it, sharing the time axis: power in the visible
   band, with a min/max envelope so burst structure survives being zoomed out.
+- **Signal detection.** On demand, the visible region is searched in both time
+  and frequency: bursts are found as rectangles, grouped into channels, and
+  listed with burst count, length, spacing and duty cycle. Clicking a row zooms
+  to it. Threshold, gap bridging, minimum area and minimum duration are live
+  knobs.
 - **Markers and measurement.** Two markers with a delta readout — including
   1/Δt, which turns a pair of bursts into a repetition rate — and a dragged
   region reporting peak, 99% occupied bandwidth, −3 dB bandwidth, noise floor,
@@ -57,6 +62,7 @@ the analysis.
 | `G` | Grid |
 | `P` | PSD strip |
 | `T` | Power strip |
+| `D` | Signals panel |
 
 ## Sample formats
 
@@ -64,6 +70,26 @@ the analysis.
 all interleaved I/Q. The format is guessed from the file extension or from
 tokens in the filename, and overridden by a SigMF `core:datatype` when one is
 present. The toolbar has the final say.
+
+## Finding signals
+
+The detector works on the grid rather than on a time-average, because a keyed
+signal is a run of bursts and averaging over time is exactly what throws that
+away. Cells are compared against their own bin's noise floor — estimated from a
+low percentile of that bin's history, capped a few dB above what most of the
+spectrum sits at, so a permanent carrier is still found rather than becoming
+its own floor. Cells that touch are joined into bursts, bursts in the same band
+are collected into a channel, and each channel reports how often it keys.
+
+Two things it deliberately does not do. It will not find a signal that both
+never stops and fills most of the span, because there is nothing left to call
+the noise. And it does not guess at shapes: a sweep comes back as one detection
+whose bounding box it barely fills, and the panel says so rather than pretending
+it is a channel.
+
+Detection runs over the visible region only, on the same layer the image is
+drawn from, and costs a few tens of milliseconds on a capture-sized grid — hence
+being off until asked for.
 
 ## How the resolution model works
 

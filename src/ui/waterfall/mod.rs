@@ -18,7 +18,7 @@ mod render;
 #[cfg(test)]
 mod fixtures;
 
-pub use layers::{PowerTrace, PsdTraces};
+pub use layers::{Detections, PowerTrace, PsdTraces};
 pub use plan::DetailRequest;
 
 use std::time::Instant;
@@ -26,12 +26,13 @@ use std::time::Instant;
 use eframe::egui;
 
 use crate::colormap::Colormap;
+use crate::dsp::detect::DetectSettings;
 use crate::dsp::spectrum::Spectrogram;
 use crate::ui::markers::MarkerState;
 use crate::ui::psd::TraceVisibility;
 use crate::ui::theme;
 
-use layers::{DetailLayer, Level, TraceKey};
+use layers::{DetailLayer, DetectKey, Level, TraceKey};
 use render::{RenderKey, SHADE_STEPS, shade_table};
 
 /// What to draw alongside the spectrogram, and the axes to label it with.
@@ -42,6 +43,17 @@ pub struct DisplayOptions {
     pub psd: Option<TraceVisibility>,
     /// Show the power-over-time strip.
     pub power: bool,
+    /// Outline detected bursts, at these settings, with one channel picked out.
+    pub detect: Option<DetectView>,
+}
+
+/// How to draw detections over the image.
+#[derive(Clone, Copy)]
+pub struct DetectView {
+    pub settings: DetectSettings,
+    /// Index into the channel list. Its bursts are drawn brightly and the rest
+    /// are dimmed — with a busy capture, every box at equal weight is noise.
+    pub selected: Option<usize>,
 }
 
 /// Upper bound on the texture we upload, guarding against huge windows / DPI.
@@ -90,6 +102,12 @@ pub struct WaterfallState {
 
     /// Cached power-over-time trace for the current view.
     power_cache: Option<(TraceKey, PowerTrace)>,
+
+    /// Cached detections for the current view and settings.
+    detect_cache: Option<(DetectKey, Detections)>,
+
+    /// Columns the last render was drawn at.
+    last_out_w: usize,
 
     /// Samples advanced per base frame. Anchors detail layers to the time axis.
     hop_base: usize,
@@ -153,6 +171,8 @@ impl WaterfallState {
             data_epoch: 0,
             psd_cache: None,
             power_cache: None,
+            detect_cache: None,
+            last_out_w: 0,
             hop_base: 1,
             detail: None,
             detail_request: None,
@@ -192,6 +212,7 @@ impl WaterfallState {
         self.data_epoch += 1;
         self.psd_cache = None;
         self.power_cache = None;
+        self.detect_cache = None;
 
         // Reset view to show everything
         self.view_x_start = 0.0;
@@ -258,6 +279,12 @@ impl WaterfallState {
         )
     }
 
+    /// Output columns the last render used. The signals panel runs detection
+    /// at the same width, so it and the image agree.
+    pub fn render_width(&self) -> usize {
+        self.last_out_w.max(1)
+    }
+
     /// Bumped whenever the analysis behind the display changes.
     pub fn data_epoch(&self) -> u64 {
         self.data_epoch
@@ -300,7 +327,7 @@ impl WaterfallState {
         opts: &DisplayOptions,
         markers: &mut MarkerState,
     ) {
-        let DisplayOptions { sample_rate, center_freq, psd, power: show_power } = *opts;
+        let DisplayOptions { sample_rate, center_freq, psd, power: show_power, detect } = *opts;
         if !self.has_data() {
             ui.centered_and_justified(|ui| {
                 ui.label("Open an IQ file to view its spectrogram");
@@ -361,6 +388,7 @@ impl WaterfallState {
         let max_dim = ui.ctx().input(|i| i.max_texture_side).clamp(1, MAX_TEX_DIM);
         let out_w = ((waterfall_width * ppp).round() as usize).clamp(1, max_dim);
         let out_h = ((waterfall_height * ppp).round() as usize).clamp(1, max_dim);
+        self.last_out_w = out_w;
         self.update_detail_request(ui.ctx(), out_w, out_h);
         self.sync_texture(ui, colormap, out_w, out_h);
 
@@ -540,6 +568,49 @@ impl WaterfallState {
             let trace = self.power_trace(out_w);
             crate::ui::power::draw_power(&painter, power_rect, trace, view_x_start, view_x_end);
             markers.draw_time_lines(&painter, power_rect, self);
+        }
+
+        // ── Detected bursts ──────────────────────────────────────────
+        if let Some(view) = detect {
+            // The transform is read out first: the detections borrow the state
+            // that holds it.
+            let (x0, x1) = (self.view_x_start, self.view_x_end);
+            let (y0, y1) = (self.view_y_start, self.view_y_end);
+            let x_span = (x1 - x0).max(f32::MIN_POSITIVE);
+            let y_span = (y1 - y0).max(f32::MIN_POSITIVE);
+            let to_screen = |x: f32, band: f32| {
+                egui::pos2(
+                    waterfall_rect.min.x + (x - x0) / x_span * waterfall_width,
+                    waterfall_rect.min.y + ((1.0 - band) - y0) / y_span * waterfall_height,
+                )
+            };
+
+            let detections = self.detections(out_w, &view.settings);
+            let clip = painter.with_clip_rect(waterfall_rect);
+            for (i, channel) in detections.channels.iter().enumerate() {
+                let picked = view.selected == Some(i);
+                // A carrier's box spans the whole view; drawn unasked it is a
+                // frame around the image rather than a useful mark.
+                if channel.continuous && !picked {
+                    continue;
+                }
+                let stroke = if picked {
+                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 214, 102))
+                } else {
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(220, 228, 250, 120),
+                    )
+                };
+                for burst in &channel.bursts {
+                    let rect = egui::Rect::from_min_max(
+                        to_screen(burst.x0, burst.band_hi),
+                        to_screen(burst.x1, burst.band_lo),
+                    )
+                    .expand(1.5);
+                    clip.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Outside);
+                }
+            }
         }
 
         // ── Markers and region measurement ───────────────────────────
@@ -800,6 +871,7 @@ impl WaterfallState {
         self.data_epoch += 1;
         self.psd_cache = None;
         self.power_cache = None;
+        self.detect_cache = None;
     }
 
     /// Get the number of frames.

@@ -23,6 +23,8 @@ pub struct ToolbarState {
     pub psd_visible: bool,
     /// Show the power-over-time strip below it.
     pub power_visible: bool,
+    /// Show the detected-signals panel.
+    pub signals_visible: bool,
     /// Which traces that strip draws.
     pub traces: TraceVisibility,
 }
@@ -43,6 +45,7 @@ impl Default for ToolbarState {
             colormap_names: names,
             psd_visible: true,
             power_visible: true,
+            signals_visible: false,
             traces: TraceVisibility::default(),
         }
     }
@@ -190,6 +193,8 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
         // ── PSD strip ────────────────────────────────────────────
         ui.checkbox(&mut state.psd_visible, "PSD")
             .on_hover_text("Spectrum traces beside the waterfall, sharing its frequency axis (P)");
+        ui.checkbox(&mut state.signals_visible, "Signals")
+            .on_hover_text("Find bursts and list them by channel (D)");
         ui.checkbox(&mut state.power_visible, "Power")
             .on_hover_text("Power in the visible band over time, under the waterfall (T)");
         ui.add_enabled_ui(state.psd_visible, |ui| {

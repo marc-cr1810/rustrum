@@ -76,6 +76,7 @@ fn parse_datatype(s: &str) -> Option<SampleFormat> {
     let s = s.strip_suffix("_le").or_else(|| s.strip_suffix("_be")).unwrap_or(&s);
 
     match s {
+        "cu8" => Some(SampleFormat::Cu8),
         "ci8" => Some(SampleFormat::Sc8),
         "ci16" => Some(SampleFormat::Sc16),
         "ci32" => Some(SampleFormat::Sc32),

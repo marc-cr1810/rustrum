@@ -81,25 +81,24 @@ impl IqFileReader {
         Ok(Some(self.format.decode(&self.read_buf)))
     }
 
-    /// Read samples with overlap support for windowed FFT.
+    /// Read `count` samples' worth of undecoded bytes.
     ///
-    /// Reads `fft_size` samples, then seeks back by `fft_size - hop_size`
-    /// so the next call overlaps correctly.
-    pub fn read_frame(
-        &mut self,
-        fft_size: usize,
-        hop_size: usize,
-    ) -> io::Result<Option<Vec<Complex<f32>>>> {
-        let samples = self.read_samples(fft_size)?;
-
-        if samples.is_some() && hop_size < fft_size {
-            // Seek back so the next read overlaps
-            let rewind_bytes = (fft_size - hop_size) * self.format.bytes_per_sample();
-            let new_offset = self.byte_offset - rewind_bytes as u64;
-            self.file.seek(SeekFrom::Start(new_offset))?;
-            self.byte_offset = new_offset;
+    /// The caller decodes them, which is what lets the whole-file pass spread
+    /// that work over its threads instead of doing it up front on one: at a
+    /// few hundred megabytes per second, decoding a large capture serially
+    /// costs more than the transforms themselves.
+    ///
+    /// Returns `None` if fewer than `count` samples are available.
+    pub fn read_raw(&mut self, count: usize) -> io::Result<Option<&[u8]>> {
+        let bytes_needed = count * self.format.bytes_per_sample();
+        if self.byte_offset + bytes_needed as u64 > self.file_size {
+            return Ok(None);
         }
 
-        Ok(samples)
+        self.read_buf.resize(bytes_needed, 0);
+        self.file.read_exact(&mut self.read_buf)?;
+        self.byte_offset += bytes_needed as u64;
+
+        Ok(Some(&self.read_buf))
     }
 }

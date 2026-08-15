@@ -28,40 +28,40 @@ pub fn fitted_fft_size(samples: u64, max: usize) -> usize {
         .unwrap_or_else(|| FFT_SIZES[0].min(max))
 }
 
-/// Cached FFT plan wrapper.
+/// A planned forward FFT, shared between threads.
 ///
-/// Holds a forward FFT plan and reusable scratch buffer for a specific FFT size.
-/// Create a new `FftProcessor` when the FFT size changes.
-pub struct FftProcessor {
+/// Planning computes twiddle factors, which costs far more than transforming a
+/// single frame. A parallel pass therefore plans once and lends the plan out:
+/// each worker brings only its own scratch buffer, which is what
+/// [`Self::scratch_len`] sizes.
+pub struct FftPlan {
     fft: Arc<dyn Fft<f32>>,
-    scratch: Vec<Complex<f32>>,
     size: usize,
 }
 
-impl FftProcessor {
-    /// Create a new FFT processor for the given size.
+impl FftPlan {
+    /// Plan a forward FFT of the given size.
     pub fn new(size: usize) -> Self {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(size);
-        let scratch_len = fft.get_inplace_scratch_len();
-
-        Self {
-            fft,
-            scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-            size,
-        }
+        Self { fft, size }
     }
 
-    /// FFT size this processor was created for.
+    /// FFT size this plan was built for.
     pub fn size(&self) -> usize {
         self.size
     }
 
-    /// Perform an in-place forward FFT on the given buffer.
+    /// Scratch elements [`Self::process`] needs.
+    pub fn scratch_len(&self) -> usize {
+        self.fft.get_inplace_scratch_len()
+    }
+
+    /// Perform an in-place forward FFT.
     ///
-    /// The buffer must have exactly `self.size` elements.
-    /// After this call, `buffer` contains the frequency-domain data.
-    pub fn process(&mut self, buffer: &mut [Complex<f32>]) {
+    /// `buffer` must hold exactly [`Self::size`] elements and `scratch` at
+    /// least [`Self::scratch_len`]. Afterwards `buffer` holds the spectrum.
+    pub fn process(&self, buffer: &mut [Complex<f32>], scratch: &mut [Complex<f32>]) {
         assert_eq!(
             buffer.len(),
             self.size,
@@ -69,7 +69,7 @@ impl FftProcessor {
             self.size,
             buffer.len()
         );
-        self.fft.process_with_scratch(buffer, &mut self.scratch);
+        self.fft.process_with_scratch(buffer, scratch);
     }
 }
 

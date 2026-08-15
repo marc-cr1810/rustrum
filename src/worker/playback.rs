@@ -1,15 +1,31 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use num_complex::Complex;
+use rayon::prelude::*;
 
 use crate::dsp::decimate::BandExtractor;
-use crate::dsp::spectrum::SpectrumProcessor;
+use crate::dsp::spectrum::{Spectrogram, SpectrumPlan};
 use crate::dsp::window::WindowFunction;
 use crate::source::format::SampleFormat;
 use crate::source::reader::IqFileReader;
+
+/// Frames transformed per read of the file. Large enough that the parallel
+/// pass has real work to divide, small enough that a block's samples stay a
+/// modest allocation — at a 75% overlap this is a few tens of megabytes.
+const FRAMES_PER_BLOCK: usize = 2048;
+
+/// Smallest run of frames handed to one worker. Enough work that setting a
+/// worker up is lost in the noise, small enough that the tail of a pass does
+/// not leave cores idle.
+const FRAMES_PER_JOB: usize = 32;
+
+/// Samples decoded per parallel chunk. Small enough to keep every core busy on
+/// a modest block, large enough that the per-chunk allocation is amortized.
+const DECODE_CHUNK_SAMPLES: usize = 16_384;
 
 /// Commands sent from the UI thread to the worker thread.
 #[derive(Debug, Clone)]
@@ -56,7 +72,7 @@ pub enum PlaybackCommand {
 /// Result sent back from the worker to the UI.
 pub struct ProcessedFile {
     /// All spectrum frames for the entire file, in order.
-    pub frames: Vec<Vec<f32>>,
+    pub frames: Spectrogram,
     /// Total complex samples in the file.
     pub total_samples: u64,
     /// Processing time (for status display).
@@ -65,7 +81,7 @@ pub struct ProcessedFile {
 
 /// A finer re-analysis of part of the file, for a zoomed-in view.
 pub struct ProcessedRange {
-    pub frames: Vec<Vec<f32>>,
+    pub frames: Spectrogram,
     /// Sample index of the first frame's first sample.
     pub start_sample: u64,
     /// Original samples between consecutive frames.
@@ -146,7 +162,7 @@ fn worker_main(cmd_rx: Receiver<PlaybackCommand>, result_tx: Sender<WorkerResult
                         let elapsed = start.elapsed().as_millis() as u64;
                         log::info!(
                             "Processed {} frames from {} in {}ms",
-                            frames.len(),
+                            frames.frames(),
                             path.display(),
                             elapsed
                         );
@@ -187,7 +203,7 @@ fn worker_main(cmd_rx: Receiver<PlaybackCommand>, result_tx: Sender<WorkerResult
                     Ok(frames) if !frames.is_empty() => {
                         log::debug!(
                             "Re-analyzed {} frames from sample {} at hop {} (decim {})",
-                            frames.len(),
+                            frames.frames(),
                             start_sample,
                             hop,
                             decim,
@@ -230,88 +246,172 @@ struct RangeJob {
 /// bins cover `1 / decim` of the sample rate. A frame then spans
 /// `fft_size * decim` original samples — the time resolution given up to buy
 /// the frequency resolution.
-fn process_range(path: &std::path::Path, job: &RangeJob) -> std::io::Result<Vec<Vec<f32>>> {
+fn process_range(path: &std::path::Path, job: &RangeJob) -> std::io::Result<Spectrogram> {
     let &RangeJob { format, fft_size, window, start_sample, sample_count, .. } = job;
     let hop = job.hop.max(1) as u64;
     let decim = job.decim.max(1);
-    let mut reader = IqFileReader::open(path, format)?;
-    let total_samples = reader.total_samples();
+    let total_samples = IqFileReader::open(path, format)?.total_samples();
     let end_sample = start_sample.saturating_add(sample_count).min(total_samples);
 
     // Band fraction 0.5 is DC, so that is where the mixer stays put.
     let shift = if decim > 1 { job.freq_center as f64 - 0.5 } else { 0.0 };
-    let mut extractor = BandExtractor::new(shift, decim);
+    let extractor = BandExtractor::new(shift, decim);
     let history = extractor.history_samples() as u64;
     let input_len = extractor.input_len(fft_size);
     let frame_span = (fft_size * decim) as u64;
 
-    let mut processor = SpectrumProcessor::new(fft_size, window);
-    let mut frames = Vec::new();
-    let mut buf: Vec<Complex<f32>> = Vec::new();
+    // Frames are placed wherever a whole window still fits before the end.
+    let frame_count = match end_sample.checked_sub(start_sample + frame_span) {
+        Some(span) => (span / hop + 1) as usize,
+        None => 0,
+    };
 
-    let mut frame_start = start_sample;
-    while frame_start + frame_span <= end_sample {
-        // The filter reaches back before the frame and forward past it. Where
-        // the file runs out at either end, zeros stand in: the frame's own
-        // samples are all present, only the filter's skirt is short.
-        let read_from = frame_start.saturating_sub(history);
-        let head_pad = (history.saturating_sub(frame_start)) as usize;
-        let wanted = input_len - head_pad;
-        let available = (total_samples - read_from).min(wanted as u64) as usize;
+    // Each worker gets its own file handle, filter and FFT plan; the frames
+    // themselves never touch each other. Deep frequency zooms filter tens of
+    // millions of samples, so this is the difference between a wait and a
+    // flicker.
+    let plan = SpectrumPlan::new(fft_size, window);
+    let mut out = Spectrogram::new(frame_count, fft_size);
+    // Where the analysis first ran out of file. A frame that cannot be read
+    // ends the layer rather than leaving a hole in the middle of it: the
+    // display maps a contiguous run of frames onto the time axis.
+    let first_gap = AtomicUsize::new(frame_count);
 
-        reader.seek_to_sample(read_from)?;
-        let Some(samples) = reader.read_samples(available)? else {
-            break;
-        };
+    out.data
+        .par_chunks_mut(fft_size)
+        .enumerate()
+        // Rayon splits until its workers stop stealing, which on cheap items is
+        // very nearly one job per frame. Every split runs the initializer, and
+        // here that opens a file and builds a filter, so the granularity is
+        // pinned to something a worker can chew on.
+        .with_min_len(FRAMES_PER_JOB)
+        .for_each_init(
+            || {
+                IqFileReader::open(path, format).ok().map(|reader| {
+                    (
+                        reader,
+                        BandExtractor::new(shift, decim),
+                        plan.processor(),
+                        Vec::<Complex<f32>>::new(),
+                    )
+                })
+            },
+            |state, (f, dst)| {
+                let Some((reader, extractor, processor, buf)) = state.as_mut() else {
+                    first_gap.fetch_min(f, Ordering::Relaxed);
+                    return;
+                };
+                let frame_start = start_sample + f as u64 * hop;
 
-        if extractor.is_identity() && samples.len() == fft_size {
-            frames.push(processor.process(&samples));
-        } else {
-            buf.clear();
-            buf.resize(head_pad, Complex::new(0.0, 0.0));
-            buf.extend_from_slice(&samples);
-            buf.resize(input_len, Complex::new(0.0, 0.0));
+                // The filter reaches back before the frame and forward past it.
+                // Where the file runs out at either end, zeros stand in: the
+                // frame's own samples are all present, only the skirt is short.
+                let read_from = frame_start.saturating_sub(history);
+                let head_pad = history.saturating_sub(frame_start) as usize;
+                let wanted = input_len - head_pad;
+                let available = (total_samples - read_from).min(wanted as u64) as usize;
 
-            let decimated = extractor.process(&buf, fft_size);
-            if decimated.len() < fft_size {
-                break;
-            }
-            frames.push(processor.process(decimated));
-        }
+                let read = reader
+                    .seek_to_sample(read_from)
+                    .ok()
+                    .and_then(|()| reader.read_samples(available).ok().flatten());
+                let Some(samples) = read else {
+                    first_gap.fetch_min(f, Ordering::Relaxed);
+                    return;
+                };
 
-        frame_start += hop;
-    }
+                if extractor.is_identity() && samples.len() == fft_size {
+                    processor.process_into(&samples, dst);
+                    return;
+                }
 
-    Ok(frames)
+                buf.clear();
+                buf.resize(head_pad, Complex::new(0.0, 0.0));
+                buf.extend_from_slice(&samples);
+                buf.resize(input_len, Complex::new(0.0, 0.0));
+
+                let decimated = extractor.process(buf, fft_size);
+                if decimated.len() == fft_size {
+                    processor.process_into(decimated, dst);
+                } else {
+                    first_gap.fetch_min(f, Ordering::Relaxed);
+                }
+            },
+        );
+
+    out.truncate(first_gap.load(Ordering::Relaxed));
+    Ok(out)
 }
 
 /// Process an entire IQ file into spectrum frames.
+///
+/// The file is read in blocks and each block's frames are transformed across
+/// all cores. This is the pass the user waits on when opening a capture, and
+/// the windows within a block are entirely independent of one another, so it
+/// is also the easiest work in the program to spread out.
 fn process_entire_file(
     path: &std::path::Path,
     format: SampleFormat,
     fft_size: usize,
     window: WindowFunction,
     overlap: f32,
-) -> std::io::Result<(Vec<Vec<f32>>, u64)> {
+) -> std::io::Result<(Spectrogram, u64)> {
     let mut reader = IqFileReader::open(path, format)?;
     let total_samples = reader.total_samples();
-    let hop_size = ((1.0 - overlap) * fft_size as f32) as usize;
-    let hop_size = hop_size.max(1);
+    let hop_size = (((1.0 - overlap) * fft_size as f32) as usize).max(1);
 
-    let mut processor = SpectrumProcessor::new(fft_size, window);
-    let mut frames = Vec::new();
+    // A frame needs a whole window behind it, so the last one starts a window
+    // short of the end.
+    let total_frames = match total_samples.checked_sub(fft_size as u64) {
+        Some(span) => (span / hop_size as u64 + 1) as usize,
+        None => 0,
+    };
 
-    loop {
-        match reader.read_frame(fft_size, hop_size)? {
-            Some(samples) => {
-                let magnitudes_db = processor.process(&samples);
-                frames.push(magnitudes_db);
-            }
-            None => break,
-        }
+    let plan = SpectrumPlan::new(fft_size, window);
+    let mut out = Spectrogram::new(total_frames, fft_size);
+    let mut first_frame = 0;
+    while first_frame < total_frames {
+        let block_frames = FRAMES_PER_BLOCK.min(total_frames - first_frame);
+        let first_sample = first_frame as u64 * hop_size as u64;
+        // Frames overlap, so a block needs one window more than its hops.
+        let block_samples = (block_frames - 1) * hop_size + fft_size;
+
+        reader.seek_to_sample(first_sample)?;
+        let Some(bytes) = reader.read_raw(block_samples)? else {
+            break;
+        };
+
+        // Decode in parallel too. Once the transforms are spread over every
+        // core, turning bytes into samples is the longest serial stretch left.
+        let per_chunk = format.bytes_per_sample() * DECODE_CHUNK_SAMPLES;
+        let samples: Vec<Complex<f32>> = bytes
+            .par_chunks(per_chunk)
+            .flat_map_iter(|chunk| format.decode(chunk))
+            .collect();
+
+        // `for_each_init` builds one processor per worker rather than per
+        // frame: planning an FFT and generating a window are far from free.
+        let block_start = first_frame * fft_size;
+        let block_end = block_start + block_frames * fft_size;
+        out.data[block_start..block_end]
+            .par_chunks_mut(fft_size)
+            .enumerate()
+            .with_min_len(FRAMES_PER_JOB)
+            .for_each_init(
+                || plan.processor(),
+                |processor, (f, dst)| {
+                    let start = f * hop_size;
+                    processor.process_into(&samples[start..start + fft_size], dst);
+                },
+            );
+
+        first_frame += block_frames;
     }
 
-    Ok((frames, total_samples))
+    // A short read leaves the tail of the buffer untouched; drop it.
+    out.truncate(first_frame);
+
+    Ok((out, total_samples))
 }
 
 #[cfg(test)]
@@ -378,7 +478,7 @@ mod tests {
         };
         let frames = process_range(&path, &base).expect("base analysis");
         assert_eq!(
-            peaks(&frames[0], 6.0).len(),
+            peaks(frames.row(0), 6.0).len(),
             1,
             "the whole-band analysis should not be able to separate them",
         );
@@ -394,7 +494,7 @@ mod tests {
         let frames = process_range(&path, &zoomed).expect("zoomed analysis");
         assert!(!frames.is_empty(), "no frames came back from the zoom-FFT");
 
-        let found = peaks(&frames[0], 6.0);
+        let found = peaks(frames.row(0), 6.0);
         assert_eq!(found.len(), 2, "zoom-FFT resolved {} peaks, wanted 2", found.len());
         assert_eq!(found[1] - found[0], 6, "peaks {found:?} are not 6 bins apart");
 
@@ -404,7 +504,7 @@ mod tests {
         // Levels have to survive the mixing and filtering: two tones at half
         // amplitude each read -6 dBFS.
         for &bin in &found {
-            let db = frames[0][bin];
+            let db = frames.row(0)[bin];
             assert!(
                 (db - -6.02).abs() < 0.5,
                 "tone at bin {bin} reads {db:.2} dBFS, expected -6",
@@ -452,9 +552,8 @@ mod tests {
             };
         let frames = process_range(&path, &job).expect("aligned analysis");
 
-        let energy: Vec<f32> = frames
-            .iter()
-            .map(|f| f.iter().cloned().fold(f32::MIN, f32::max))
+        let energy: Vec<f32> = (0..frames.frames())
+            .map(|f| frames.row(f).iter().cloned().fold(f32::MIN, f32::max))
             .collect();
         let loudest = (0..energy.len()).max_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
         assert_eq!(loudest, burst_frame, "burst landed in frame {loudest}");

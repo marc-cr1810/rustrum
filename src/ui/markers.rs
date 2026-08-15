@@ -251,6 +251,39 @@ impl MarkerState {
         }
     }
 
+    /// Mark where the markers and selection fall on a strip that shares the
+    /// waterfall's time axis, so the two line up by eye.
+    pub fn draw_time_lines(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        waterfall: &WaterfallState,
+    ) {
+        let x_of = |x: f32| {
+            let (fx, _) = waterfall.data_to_view(x, 0.0);
+            rect.min.x + fx * rect.width()
+        };
+        let clip = painter.with_clip_rect(rect);
+
+        if let Some(sel) = self.selection {
+            let (a, b) = (x_of(sel.x0), x_of(sel.x1));
+            clip.rect_filled(
+                egui::Rect::from_min_max(egui::pos2(a, rect.min.y), egui::pos2(b, rect.max.y)),
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(120, 170, 255, 24),
+            );
+        }
+
+        for (i, marker) in self.markers.iter().enumerate() {
+            let Some(marker) = marker else { continue };
+            let x = x_of(marker.x);
+            clip.line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+                egui::Stroke::new(1.0_f32, marker_color(i).gamma_multiply(0.7)),
+            );
+        }
+    }
+
     /// The readout lines: marker positions, their delta, and region stats.
     fn readout(
         &self,
@@ -392,7 +425,8 @@ fn snap_to_peak(
 mod tests {
     use super::*;
     use crate::colormap;
-    use crate::ui::waterfall::WaterfallState;
+    use crate::dsp::spectrum::Spectrogram;
+    use crate::ui::waterfall::{DisplayOptions, WaterfallState};
 
     const BINS: usize = 64;
     const HOP: usize = 512;
@@ -416,7 +450,7 @@ mod tests {
             })
             .collect();
         let mut w = WaterfallState::new();
-        w.load_frames(frames, HOP);
+        w.load_frames(Spectrogram::from_rows(frames), HOP);
         w
     }
 
@@ -444,7 +478,17 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    w.draw(ui, cmap.as_ref(), 2_400_000.0, 915_000_000.0, markers, None);
+                    w.draw(
+                        ui,
+                        cmap.as_ref(),
+                        &DisplayOptions {
+                            sample_rate: 2_400_000.0,
+                            center_freq: 915_000_000.0,
+                            psd: None,
+                            power: false,
+                        },
+                        markers,
+                    );
                 });
         });
     }

@@ -6,7 +6,7 @@ use crate::colormap::{self, Colormap};
 use crate::dsp::fft::fitted_fft_size;
 use crate::ui::markers::MarkerState;
 use crate::ui::toolbar::{self, ToolbarState};
-use crate::ui::waterfall::WaterfallState;
+use crate::ui::waterfall::{DisplayOptions, WaterfallState};
 use crate::ui::theme;
 use crate::worker::{PlaybackCommand, WorkerHandle, WorkerResult};
 
@@ -83,7 +83,10 @@ impl RustrumApp {
     /// Open a file using the native file dialog.
     fn pick_file() -> Option<PathBuf> {
         rfd::FileDialog::new()
-            .add_filter("IQ Files", &["raw", "iq", "bin", "dat", "sigmf-data", "cf32", "cs16", "cs8"])
+            .add_filter(
+                "IQ Files",
+                &["raw", "iq", "bin", "dat", "sigmf-data", "cf32", "cs16", "cs8", "cu8"],
+            )
             .add_filter("All Files", &["*"])
             .pick_file()
     }
@@ -169,12 +172,30 @@ impl RustrumApp {
         self.current_file = Some(path);
     }
 
+    /// Dim the window and say what dropping will do, while a file is held
+    /// over it.
+    fn draw_drop_hint(&self, ctx: &egui::Context) {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop_hint"),
+        ));
+        let screen = ctx.screen_rect();
+        painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(170));
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop an IQ capture to open it",
+            egui::FontId::proportional(22.0),
+            egui::Color32::from_rgb(225, 232, 250),
+        );
+    }
+
     /// Parse numeric values from toolbar text fields.
     fn parse_toolbar_values(&mut self) {
-        if let Ok(rate) = self.toolbar.sample_rate_text.parse::<f64>() {
-            if rate > 0.0 {
-                self.sample_rate = rate;
-            }
+        if let Ok(rate) = self.toolbar.sample_rate_text.parse::<f64>()
+            && rate > 0.0
+        {
+            self.sample_rate = rate;
         }
         if let Ok(cf) = self.toolbar.center_freq_text.parse::<f64>() {
             self.center_freq = cf;
@@ -193,7 +214,7 @@ impl eframe::App for RustrumApp {
         while let Ok(result) = self.worker.result_rx.try_recv() {
             match result {
                 WorkerResult::File(file) => {
-                    let num_frames = file.frames.len();
+                    let num_frames = file.frames.frames();
                     self.waterfall.load_frames(file.frames, self.hop_size());
                     self.processing = false;
                     self.status_msg = format!(
@@ -254,6 +275,18 @@ impl eframe::App for RustrumApp {
             };
         }
 
+        // ── Files dropped on the window ──────────────────────────────
+        // Only the first: opening several captures at once would just be the
+        // last one winning, with a pass over each of the others wasted first.
+        if let Some(path) = ctx.input(|i| {
+            i.raw.dropped_files.iter().find_map(|f| f.path.clone())
+        }) {
+            self.load_file(path);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            self.draw_drop_hint(ctx);
+        }
+
         // Shortcuts, unless a text field has the keyboard.
         if !ctx.wants_keyboard_input() {
             let key = |k| ctx.input(|i| i.key_pressed(k));
@@ -262,6 +295,9 @@ impl eframe::App for RustrumApp {
             }
             if key(egui::Key::P) {
                 self.toolbar.psd_visible = !self.toolbar.psd_visible;
+            }
+            if key(egui::Key::T) {
+                self.toolbar.power_visible = !self.toolbar.power_visible;
             }
             if key(egui::Key::Escape) || key(egui::Key::Delete) {
                 self.markers.clear();
@@ -351,17 +387,22 @@ impl eframe::App for RustrumApp {
                 self.waterfall.draw(
                     ui,
                     self.colormap.as_ref(),
-                    sample_rate,
-                    center_freq,
+                    &DisplayOptions {
+                        sample_rate,
+                        center_freq,
+                        psd: self.toolbar.psd_visible.then_some(self.toolbar.traces),
+                        power: self.toolbar.power_visible,
+                    },
                     &mut self.markers,
-                    self.toolbar.psd_visible.then_some(self.toolbar.traces),
                 );
             }
         });
 
         // ── Re-analyze the visible range when zoomed past the base data ──
-        if let Some(request) = self.waterfall.take_detail_request() {
-            if let Some(path) = self.current_file.clone() {
+        if let Some(request) = self.waterfall.take_detail_request()
+            && let Some(path) = self.current_file.clone()
+        {
+            {
                 self.worker.send(PlaybackCommand::ProcessRange {
                     path,
                     format: self.toolbar.selected_format,
@@ -380,10 +421,10 @@ impl eframe::App for RustrumApp {
 
         // ── Apply deferred actions ───────────────────────────────────
 
-        if wants_open_file {
-            if let Some(path) = Self::pick_file() {
-                self.load_file(path);
-            }
+        if wants_open_file
+            && let Some(path) = Self::pick_file()
+        {
+            self.load_file(path);
         }
 
         if wants_dsp_change {
@@ -473,7 +514,7 @@ mod tests {
         w.load_frames(file.frames, hop);
 
         // Zoom to 50 kHz around the tones, the whole capture in time.
-        let band = 0.5 + tone_hz / FS as f64;
+        let band = 0.5 + tone_hz / FS;
         let half = 50_000.0 / FS / 2.0;
         w.zoom_to(0.0, 1.0, (band - half) as f32, (band + half) as f32);
 
@@ -497,7 +538,17 @@ mod tests {
         let mut frame = |w: &mut WaterfallState| {
             let _ = ctx.run(input.clone(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    w.draw(ui, cmap.as_ref(), FS, 915e6, &mut markers, None);
+                    w.draw(
+                        ui,
+                        cmap.as_ref(),
+                        &DisplayOptions {
+                            sample_rate: FS,
+                            center_freq: 915e6,
+                            psd: None,
+                            power: false,
+                        },
+                        &mut markers,
+                    );
                 });
             });
         };

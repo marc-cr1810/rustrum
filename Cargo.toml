@@ -14,6 +14,9 @@ rustfft = "6"
 # Thread-safe channels (worker <-> UI)
 crossbeam-channel = "0.5"
 
+# Data parallelism for the FFT passes
+rayon = "1"
+
 # File dialog
 rfd = "0.15"
 

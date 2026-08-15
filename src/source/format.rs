@@ -6,6 +6,9 @@ use num_complex::Complex;
 /// Integer formats are normalized to [-1.0, +1.0] on decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SampleFormat {
+    /// Unsigned complex 8-bit integers (u8 + u8), offset binary about 127.5.
+    /// 2 bytes/sample. What rtl_sdr and most cheap SDRs write.
+    Cu8,
     /// Signed complex 8-bit integers (i8 + i8). 2 bytes/sample.
     Sc8,
     /// Signed complex 16-bit integers (i16 + i16). 4 bytes/sample.
@@ -22,6 +25,7 @@ impl SampleFormat {
     /// Bytes consumed per complex sample (I + Q pair).
     pub fn bytes_per_sample(self) -> usize {
         match self {
+            SampleFormat::Cu8 => 2,
             SampleFormat::Sc8 => 2,
             SampleFormat::Sc16 => 4,
             SampleFormat::Sc32 => 8,
@@ -33,6 +37,7 @@ impl SampleFormat {
     /// Human-readable label for UI display.
     pub fn label(self) -> &'static str {
         match self {
+            SampleFormat::Cu8 => "cu8",
             SampleFormat::Sc8 => "sc8",
             SampleFormat::Sc16 => "sc16",
             SampleFormat::Sc32 => "sc32",
@@ -44,6 +49,7 @@ impl SampleFormat {
     /// All supported formats, for UI enumeration.
     pub fn all() -> &'static [SampleFormat] {
         &[
+            SampleFormat::Cu8,
             SampleFormat::Sc8,
             SampleFormat::Sc16,
             SampleFormat::Sc32,
@@ -60,7 +66,8 @@ impl SampleFormat {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_lowercase();
             match ext_lower.as_str() {
-                "sc8" | "c8" | "ci8" | "cs8" | "cu8" | "u8" => return Some(SampleFormat::Sc8),
+                "cu8" | "u8" | "rtl" => return Some(SampleFormat::Cu8),
+                "sc8" | "c8" | "ci8" | "cs8" => return Some(SampleFormat::Sc8),
                 "sc16" | "c16" | "ci16" | "cs16" => return Some(SampleFormat::Sc16),
                 "sc32" | "c32" | "ci32" | "cs32" => return Some(SampleFormat::Sc32),
                 "fc32" | "cf32" | "f32" | "float" | "complex" => return Some(SampleFormat::Fc32),
@@ -72,6 +79,9 @@ impl SampleFormat {
         // 2. Check filename / path string for format tokens
         if path_str.contains("sc16") || path_str.contains("cs16") || path_str.contains("_c16") {
             return Some(SampleFormat::Sc16);
+        }
+        if path_str.contains("cu8") || path_str.contains("_u8") {
+            return Some(SampleFormat::Cu8);
         }
         if path_str.contains("sc8") || path_str.contains("cs8") || path_str.contains("_c8") {
             return Some(SampleFormat::Sc8);
@@ -96,7 +106,7 @@ impl SampleFormat {
     pub fn decode(self, bytes: &[u8]) -> Vec<Complex<f32>> {
         let bps = self.bytes_per_sample();
         assert!(
-            bytes.len() % bps == 0,
+            bytes.len().is_multiple_of(bps),
             "byte slice length {} is not a multiple of {} (format {:?})",
             bytes.len(),
             bps,
@@ -106,6 +116,17 @@ impl SampleFormat {
         let mut out = Vec::with_capacity(num_samples);
 
         match self {
+            SampleFormat::Cu8 => {
+                // Offset binary: mid-scale is 127.5, so a silent capture of all
+                // 127s or 128s decodes to a half-LSB of DC rather than a large
+                // one — which is what shows up as a bright line down the middle
+                // of the waterfall if the offset is taken as 128.
+                for chunk in bytes.chunks_exact(2) {
+                    let i = (chunk[0] as f32 - 127.5) / 127.5;
+                    let q = (chunk[1] as f32 - 127.5) / 127.5;
+                    out.push(Complex::new(i, q));
+                }
+            }
             SampleFormat::Sc8 => {
                 for chunk in bytes.chunks_exact(2) {
                     let i = chunk[0] as i8 as f32 / 128.0;
@@ -192,7 +213,23 @@ mod tests {
     }
 
     #[test]
+    fn cu8_decodes_around_mid_scale() {
+        // rtl_sdr writes offset binary: 0 is the most negative sample, 255 the
+        // most positive, and a quiet capture sits at 127/128.
+        let samples = SampleFormat::Cu8.decode(&[255, 0, 127, 128]);
+        assert_eq!(samples.len(), 2);
+        assert!((samples[0].re - 1.0).abs() < 0.01, "full scale: {}", samples[0].re);
+        assert!((samples[0].im - -1.0).abs() < 0.01);
+
+        // The quiet pair must straddle zero rather than sitting off to one
+        // side; a constant offset here becomes a DC spike in every frame.
+        assert!(samples[1].re < 0.0 && samples[1].im > 0.0);
+        assert!((samples[1].re + samples[1].im).abs() < 1e-6);
+    }
+
+    #[test]
     fn test_bytes_per_sample() {
+        assert_eq!(SampleFormat::Cu8.bytes_per_sample(), 2);
         assert_eq!(SampleFormat::Sc8.bytes_per_sample(), 2);
         assert_eq!(SampleFormat::Sc16.bytes_per_sample(), 4);
         assert_eq!(SampleFormat::Sc32.bytes_per_sample(), 8);
@@ -205,6 +242,13 @@ mod tests {
         use std::path::Path;
         assert_eq!(SampleFormat::from_path(Path::new("signal.sc16")), Some(SampleFormat::Sc16));
         assert_eq!(SampleFormat::from_path(Path::new("capture.cs8")), Some(SampleFormat::Sc8));
+        // The unsigned and signed 8-bit formats must not be confused: reading
+        // one as the other leaves the whole capture offset by half scale.
+        assert_eq!(SampleFormat::from_path(Path::new("dump.cu8")), Some(SampleFormat::Cu8));
+        assert_eq!(
+            SampleFormat::from_path(Path::new("gqrx_20240101_cu8.raw")),
+            Some(SampleFormat::Cu8),
+        );
         assert_eq!(SampleFormat::from_path(Path::new("test_fc32.bin")), Some(SampleFormat::Fc32));
         assert_eq!(SampleFormat::from_path(Path::new("unknown_file")), None);
     }

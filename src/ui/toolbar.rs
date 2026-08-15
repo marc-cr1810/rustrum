@@ -21,6 +21,8 @@ pub struct ToolbarState {
     pub colormap_names: Vec<String>,
     /// Show the PSD strip beside the spectrogram.
     pub psd_visible: bool,
+    /// Show the power-over-time strip below it.
+    pub power_visible: bool,
     /// Which traces that strip draws.
     pub traces: TraceVisibility,
 }
@@ -40,6 +42,7 @@ impl Default for ToolbarState {
             selected_colormap_idx: colormap::DEFAULT_COLORMAP_IDX,
             colormap_names: names,
             psd_visible: true,
+            power_visible: true,
             traces: TraceVisibility::default(),
         }
     }
@@ -187,6 +190,8 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
         // ── PSD strip ────────────────────────────────────────────
         ui.checkbox(&mut state.psd_visible, "PSD")
             .on_hover_text("Spectrum traces beside the waterfall, sharing its frequency axis (P)");
+        ui.checkbox(&mut state.power_visible, "Power")
+            .on_hover_text("Power in the visible band over time, under the waterfall (T)");
         ui.add_enabled_ui(state.psd_visible, |ui| {
             ui.menu_button("Traces", |ui| {
                 ui.checkbox(&mut state.traces.avg, "Average over view");

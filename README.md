@@ -177,6 +177,30 @@ it extracted: panning to its edge hands back to the whole-file pass and asks for
 the band now on screen, rather than showing the filter's skirt as if the signals
 in it had faded.
 
+## What a zoomed-out view is showing
+
+A column of the image usually covers many analysis frames, and a row covers
+many bins. Both are reduced by averaging the **power** they stand for, not the
+dB values. The mean of the dB is the geometric mean of the power, which a brief
+burst barely moves: one frame in sixteen at 25 dB over the floor lifts a dB
+average by 1.6 dB and a power average by 13. Several pyramid levels deep —
+which is where a whole capture on one screen reads from — that is the difference
+between a burst you can see and one lost in the noise, and it is also what stops
+two passes of the same emitter rendering at very different brightnesses
+depending on how they happen to fall across the frames being collapsed.
+
+The colour scale is anchored to the noise rather than to a low percentile. A
+percentile has nothing under it to hold it in place: noise is Rayleigh, so its
+own deep fades run 15–20 dB below its mean, and a capture taken wider than the
+front end passes has dead bins at both edges of the span that are lower still.
+Both drag the floor well under the level signals actually sit in, and the
+picture then opens with its noise rendered a third of the way up the colour ramp
+— a bright, busy background with only the top of the ramp left to tell signals
+apart. The floor is instead set a little below the most common level in the
+capture, which is its noise floor whatever else is in it, since a signal is by
+definition the exception however loud it is. The auto button beside the dB
+range in the status bar re-runs it.
+
 ## Layout
 
 | Path | Contents |

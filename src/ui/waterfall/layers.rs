@@ -21,6 +21,59 @@ pub(super) const PYRAMID_FACTOR: usize = 4;
 /// Frames the PSD traces will scan before they start sampling every nth.
 const MAX_TRACE_FRAMES: usize = 8192;
 
+/// How far below the noise the colour scale starts. Enough that the noise is
+/// still drawn as texture rather than as flat black, and no more.
+const NOISE_HEADROOM_DB: f32 = 6.0;
+
+/// Narrowest colour scale auto-ranging will settle on.
+const MIN_RANGE_DB: f32 = 24.0;
+
+/// Width of the histogram bins the noise floor is found in.
+const LEVEL_BIN_DB: f32 = 1.0;
+
+/// The level a capture spends most of its time and bandwidth at.
+///
+/// That is its noise floor, whatever else is in it: a signal is by definition
+/// the exception, however loud and however many there are. Taking the mode
+/// rather than a percentile means nothing has to be assumed about how much of
+/// the span or of the time is occupied, and the dead edges of an
+/// over-wide capture are left out of it rather than defining it.
+///
+/// `sorted` must be sorted ascending and hold at least two values.
+fn modal_level(sorted: &[f32]) -> f32 {
+    // The outermost thousandth at each end is dropped first: one dead bin at
+    // -300 dB would otherwise stretch the histogram until the whole capture
+    // fell into a single bin of it.
+    let last = sorted.len() - 1;
+    let lo = sorted[last / 1000];
+    let hi = sorted[last - last / 1000];
+    // Non-finite values were filtered out before the sort, so this is only
+    // the genuinely flat case.
+    if hi <= lo {
+        return lo;
+    }
+
+    let count = (((hi - lo) / LEVEL_BIN_DB).ceil() as usize).clamp(1, 4096);
+    let width = (hi - lo) / count as f32;
+    let mut hist = vec![0_u32; count];
+    for &v in sorted {
+        let bin = ((v - lo) / width) as isize;
+        if let Ok(bin) = usize::try_from(bin) {
+            hist[bin.min(count - 1)] += 1;
+        }
+    }
+
+    // Smoothed over three bins before the peak is taken: the exact bin
+    // boundaries are arbitrary, and a flat-topped distribution can otherwise
+    // hand the peak to whichever neighbour the rounding favoured.
+    let at = |i: usize| hist.get(i).copied().unwrap_or(0) as u64;
+    let peak = (0..count)
+        .max_by_key(|&i| at(i.wrapping_sub(1)) + at(i) + at(i + 1))
+        .unwrap_or(0);
+
+    lo + (peak as f32 + 0.5) * width
+}
+
 /// One level of the time-axis mip pyramid.
 ///
 /// Level 0 is the raw data; each subsequent level averages groups of
@@ -246,21 +299,33 @@ impl WaterfallState {
             let src = self.levels.last().unwrap();
             let out_frames = src.frames.div_ceil(PYRAMID_FACTOR);
             let mut data = vec![0.0_f32; out_frames * bins];
+            let mut acc = vec![0.0_f64; bins];
 
             for f in 0..out_frames {
                 let first = f * PYRAMID_FACTOR;
                 let last = (first + PYRAMID_FACTOR).min(src.frames);
                 let dst = &mut data[f * bins..(f + 1) * bins];
+                acc.fill(0.0);
 
+                // Averaged as power, not as dB. The mean of the dB values is
+                // the geometric mean of the power, which a brief burst barely
+                // moves: one frame in sixteen at 25 dB over the floor lifts a
+                // dB average by 1.6 dB and a power average by 13. Two or three
+                // pyramid levels deep — which is where a whole capture on one
+                // screen reads from — that is the difference between a burst
+                // you can see and one indistinguishable from the noise, and it
+                // is also why two passes of the same emitter can come out at
+                // very different brightnesses depending on how they happen to
+                // straddle the frames being collapsed.
                 for src_frame in first..last {
                     let row = &src.data[src_frame * bins..(src_frame + 1) * bins];
-                    for (d, s) in dst.iter_mut().zip(row) {
-                        *d += *s;
+                    for (a, s) in acc.iter_mut().zip(row) {
+                        *a += db_to_power(*s);
                     }
                 }
-                let inv = 1.0 / (last - first) as f32;
-                for d in dst.iter_mut() {
-                    *d *= inv;
+                let inv = 1.0 / (last - first) as f64;
+                for (d, a) in dst.iter_mut().zip(&acc) {
+                    *d = power_to_db(*a * inv);
                 }
             }
 
@@ -273,12 +338,21 @@ impl WaterfallState {
 
     /// Set floor/ceiling from the data's dB distribution.
     ///
-    /// Percentiles rather than min/max: a single dead bin or one DC spike would
-    /// otherwise stretch the range until everything collapses into one color.
-    /// The ceiling sits at p99.5 rather than the extreme tail because LO leakage
-    /// occupies a whole row — around 0.05% of all cells at a typical FFT size —
-    /// which is enough to drag a p99.9 ceiling up by 20 dB and dim everything
-    /// else. Signals above the ceiling simply clip to the top color.
+    /// The floor is anchored to the noise rather than to a low percentile. A
+    /// percentile has nothing under it to hold it in place: the noise is
+    /// Rayleigh, so its own deep fades run 15-20 dB below its mean, and a
+    /// capture taken wider than the front end passes has dead bins at both
+    /// edges of the span that are lower still. Both drag a low percentile well
+    /// under the level the signals actually sit in, and the picture then opens
+    /// with its noise floor rendered a third of the way up the colour ramp:
+    /// a bright, busy background with only the top of the ramp left to tell
+    /// signals apart. Anchored to the noise, the same captures put their floor
+    /// at about a sixth of the ramp and the signals stand out.
+    ///
+    /// The ceiling sits at p99.5 rather than the extreme tail because LO
+    /// leakage occupies a whole row — around 0.05% of all cells at a typical
+    /// FFT size — which is enough to drag a p99.9 ceiling up by 20 dB and dim
+    /// everything else. Signals above the ceiling simply clip to the top color.
     pub fn auto_range(&mut self) {
         let Some(level) = self.levels.first() else {
             return;
@@ -307,14 +381,13 @@ impl WaterfallState {
         samples.sort_unstable_by(f32::total_cmp);
 
         let pct = |p: f32| samples[((samples.len() - 1) as f32 * p) as usize];
-        let mut floor = pct(0.05);
+        let floor = modal_level(&samples) - NOISE_HEADROOM_DB;
         let mut ceiling = pct(0.995);
 
-        // Keep a usable span even for near-constant data (e.g. pure noise).
-        if ceiling - floor < 12.0 {
-            let mid = (ceiling + floor) * 0.5;
-            floor = mid - 6.0;
-            ceiling = mid + 6.0;
+        // Keep a usable span even where there is nothing above the noise — a
+        // capture of an empty band still has its texture worth looking at.
+        if ceiling - floor < MIN_RANGE_DB {
+            ceiling = floor + MIN_RANGE_DB;
         }
 
         self.floor_db = (floor * 10.0).round() / 10.0;
@@ -739,6 +812,14 @@ fn db_to_power(db: f32) -> f64 {
     }
 }
 
+/// The dB level a linear power stands for, floored well under anything an
+/// analysis produces so that a silent cell reads as very quiet rather than as
+/// negative infinity.
+#[inline]
+fn power_to_db(power: f64) -> f32 {
+    (10.0 * power.max(1e-30).log10()) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +853,106 @@ mod tests {
 
         assert!(w.floor_db > -100.0, "floor {} pulled down by outlier", w.floor_db);
         assert!(w.ceiling_db > w.floor_db);
+    }
+
+    #[test]
+    fn the_colour_floor_follows_the_noise_not_the_quiet_edges_of_the_span() {
+        // A capture taken wider than the front end passes has dead bins at
+        // both edges of the span, well below the noise the signals sit in. A
+        // low percentile lands in them, and the picture then opens with its
+        // noise floor a third of the way up the colour ramp: a bright, busy
+        // background with only the top of the ramp left to tell signals apart.
+        let bins = 256;
+        let frames = 300;
+        let edge = bins / 8; // the outer eighth at each end is filtered away
+        let rows: Vec<Vec<f32>> = (0..frames)
+            .map(|t| {
+                (0..bins)
+                    .map(|b| {
+                        if b < edge || b >= bins - edge {
+                            -95.0
+                        } else if b == bins / 2 && t % 5 == 0 {
+                            -50.0
+                        } else {
+                            -77.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut w = WaterfallState::new();
+        w.load_frames(Spectrogram::from_rows(rows), TEST_HOP);
+
+        assert!(
+            (w.floor_db - (-77.0 - NOISE_HEADROOM_DB)).abs() < 2.0,
+            "floor {} is not anchored to the -77 dB noise",
+            w.floor_db,
+        );
+        let noise_on_ramp = (-77.0 - w.floor_db) / (w.ceiling_db - w.floor_db);
+        assert!(
+            noise_on_ramp < 0.3,
+            "noise renders {:.0}% up the colour ramp",
+            noise_on_ramp * 100.0,
+        );
+    }
+
+    #[test]
+    fn the_colour_scale_keeps_a_usable_span_over_bare_noise() {
+        let bins = 64;
+        let rows: Vec<Vec<f32>> = (0..300).map(|_| vec![-80.0_f32; bins]).collect();
+        let mut w = WaterfallState::new();
+        w.load_frames(Spectrogram::from_rows(rows), TEST_HOP);
+
+        assert!(w.floor_db < -80.0, "floor {} is above the noise", w.floor_db);
+        assert!(
+            w.ceiling_db - w.floor_db >= MIN_RANGE_DB - 0.2,
+            "span {} is too narrow to shade anything",
+            w.ceiling_db - w.floor_db,
+        );
+    }
+
+    #[test]
+    fn a_brief_burst_survives_being_collapsed_into_the_pyramid() {
+        // One frame in sixteen, 30 dB over the floor. Averaged as dB it would
+        // come back under 2 dB up and be indistinguishable from the noise at
+        // any zoomed-out view; averaged as the power it stands for, it is
+        // still most of the way up.
+        let bins = 8;
+        let frames = 4096;
+        let rows: Vec<Vec<f32>> = (0..frames)
+            .map(|t| {
+                let level = if t % 16 == 0 { -50.0 } else { -80.0 };
+                vec![level; bins]
+            })
+            .collect();
+
+        let mut w = WaterfallState::new();
+        w.load_frames(Spectrogram::from_rows(rows), TEST_HOP);
+
+        let top = w.levels.last().expect("no pyramid");
+        assert!(top.frames < frames, "the pyramid did not shrink");
+        let collapsed = top.data[0];
+        assert!(
+            collapsed > -70.0,
+            "a burst 30 dB up came back at {collapsed} dB over a -80 dB floor",
+        );
+        // And it has not been turned into a peak hold: a burst that fills one
+        // frame in sixteen must still read below one that fills them all.
+        assert!(collapsed < -55.0, "collapsed level {collapsed} is a peak, not a mean");
+    }
+
+    #[test]
+    fn the_noise_floor_is_found_whatever_sits_on_top_of_it() {
+        // Half the span occupied by a strong signal must not move the floor:
+        // the mode is the level most cells share, not the middle of the range.
+        let quiet: Vec<f32> = (0..2000).map(|i| -80.0 + (i % 7) as f32 * 0.4).collect();
+        let loud: Vec<f32> = (0..1200).map(|i| -30.0 + (i % 5) as f32 * 0.3).collect();
+        let mut all: Vec<f32> = quiet.iter().chain(&loud).copied().collect();
+        all.sort_unstable_by(f32::total_cmp);
+
+        let mode = modal_level(&all);
+        assert!((mode - -79.0).abs() < 2.0, "mode {mode} is not the noise floor");
     }
 
     #[test]
@@ -937,3 +1118,4 @@ mod tests {
         assert!(hi > -1.0, "band power {hi} dB is below the tone in it");
     }
 }
+

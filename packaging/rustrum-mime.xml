@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-iq-data">
+    <comment>Raw IQ capture</comment>
+    <comment xml:lang="en">Raw IQ capture</comment>
+    <generic-icon name="application-x-executable"/>
+    <!-- Only extensions that name a sample format outright. Deliberately not
+         *.raw, *.bin or *.dat: those belong to everything and nothing. -->
+    <glob pattern="*.cu8"/>
+    <glob pattern="*.sc8"/>
+    <glob pattern="*.ci8"/>
+    <glob pattern="*.cs8"/>
+    <glob pattern="*.sc16"/>
+    <glob pattern="*.ci16"/>
+    <glob pattern="*.cs16"/>
+    <glob pattern="*.c16"/>
+    <glob pattern="*.sc32"/>
+    <glob pattern="*.ci32"/>
+    <glob pattern="*.cs32"/>
+    <glob pattern="*.fc32"/>
+    <glob pattern="*.cf32"/>
+    <glob pattern="*.fc64"/>
+    <glob pattern="*.cf64"/>
+    <glob pattern="*.iq"/>
+  </mime-type>
+  <mime-type type="application/x-sigmf-data">
+    <comment>SigMF recording</comment>
+    <comment xml:lang="en">SigMF recording</comment>
+    <generic-icon name="application-x-executable"/>
+    <glob pattern="*.sigmf-data"/>
+  </mime-type>
+</mime-info>

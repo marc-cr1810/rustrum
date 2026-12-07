@@ -55,7 +55,12 @@ impl Default for ToolbarState {
 #[derive(Default)]
 pub struct ToolbarActions {
     pub open_file: bool,
+    /// Something the analysis depends on changed: the file has to be re-run.
     pub dsp_changed: bool,
+    /// Only the axis labels and readouts changed. The sample rate and centre
+    /// frequency do not enter the analysis at all, so re-running the file for
+    /// them would spend a pass over a capture to relabel an axis.
+    pub axes_changed: bool,
     pub colormap_changed: bool,
 }
 
@@ -74,6 +79,7 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
         // ── Sample format ────────────────────────────────
         ui.label("Format:");
         let format_label = state.selected_format.label();
+        let prev_format = state.selected_format;
         egui::ComboBox::from_id_salt("format_combo")
             .selected_text(format_label)
             .width(60.0)
@@ -82,6 +88,12 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
                     ui.selectable_value(&mut state.selected_format, *fmt, fmt.label());
                 }
             });
+        // How the bytes are decoded is the one setting that changes everything
+        // downstream, and picking it by hand is the whole point of the
+        // dropdown: it used to be read only on the next unrelated change.
+        if state.selected_format != prev_format {
+            actions.dsp_changed = true;
+        }
 
         // ── Sample rate ──────────────────────────────────
         ui.label("Rate:");
@@ -90,8 +102,8 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
                 .desired_width(80.0)
                 .hint_text("Hz"),
         );
-        if rate_response.lost_focus() {
-            actions.dsp_changed = true;
+        if rate_response.changed() {
+            actions.axes_changed = true;
         }
 
         // ── Center frequency ─────────────────────────────
@@ -101,8 +113,8 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
                 .desired_width(100.0)
                 .hint_text("Hz"),
         );
-        if center_response.lost_focus() {
-            actions.dsp_changed = true;
+        if center_response.changed() {
+            actions.axes_changed = true;
         }
 
         ui.separator();

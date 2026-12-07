@@ -32,6 +32,32 @@ Built on [egui]/wgpu with [rustfft]; no SDR hardware or network access involved.
 - **SigMF sidecars** for sample rate, centre frequency and datatype, and format
   sniffing from the filename otherwise.
 
+## Installing (Linux)
+
+```bash
+./install.sh
+```
+
+That builds the release binary and installs it, a desktop entry, an icon and
+MIME globs for the unambiguous IQ extensions under `~/.local` — so Rustrum
+appears in the applications menu and captures can be opened with it from a file
+manager. Run it as root to install under `/usr/local` instead, or pass
+`--prefix` for anywhere else:
+
+```bash
+./install.sh --prefix /opt/rustrum
+```
+
+Other options: `--no-build` installs the binary already in `target/release`,
+`--destdir` stages the whole install under a directory and leaves the system's
+desktop, MIME and icon databases untouched (for packagers), and `--uninstall`
+removes everything a matching run installed.
+
+The sources for the entry, icon and MIME globs live in [`packaging/`](packaging).
+The desktop entry's `StartupWMClass` matches the app id set in
+[`src/main.rs`](src/main.rs); keep the two in step or the window will not pair
+with its launcher icon.
+
 ## Running
 
 ```bash
@@ -39,7 +65,9 @@ cargo run --release -- path/to/capture.cf32
 ```
 
 The path is optional: `cargo run --release` opens empty, and files can be
-dropped onto the window or opened from the toolbar.
+dropped onto the window or opened from the toolbar. The file dialog lists every
+extension the loader understands and opens in the directory the last capture
+came from, which is remembered between runs.
 
 Set the sample rate and centre frequency in the toolbar if the capture has no
 `.sigmf-meta` beside it — they only affect the axis labels and the readouts, not
@@ -106,9 +134,18 @@ as a layer with its own time span, bin count and frequency extent, and the
 renderer treats it exactly like the base data. Layers are levelled to a common
 resolution bandwidth so the noise floor does not step when one takes over.
 
-Both the memory a layer may occupy and the work behind it are bounded; past
+Two things bound how far the trade can be pushed. A window is never shortened
+past the point where its bins would fill the rows on screen — beyond that the
+image gains columns it cannot show and loses detail it could have — and zooming
+stops once the view holds too few samples for even the shortest window to
+describe, since past that there is no analysis left to ask for.
+
+Both the memory a layer may occupy and the work behind it are bounded too; past
 those limits the time axis is coarsened, since that is the axis a frequency zoom
-cares least about.
+cares least about. A decimated layer speaks only for the flat middle of the band
+it extracted: panning to its edge hands back to the whole-file pass and asks for
+the band now on screen, rather than showing the filter's skirt as if the signals
+in it had faded.
 
 ## Layout
 

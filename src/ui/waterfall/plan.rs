@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::dsp::decimate::decim_for_span;
-use crate::dsp::fft::fitted_fft_size;
+use crate::dsp::decimate::{decim_for_span, trusted_band_frac};
+use crate::dsp::fft::{fitted_fft_size, longest_fft_size};
 use crate::dsp::spectrum::Spectrogram;
 
 use super::layers::DetailLayer;
@@ -156,6 +156,9 @@ impl WaterfallState {
         }
 
         let half_band = 0.5 / decim as f32;
+        // Only the flat middle of the extracted band is the spectrum as it
+        // was; the rest is the decimating filter's skirt.
+        let half_trust = 0.5 * trusted_band_frac(decim);
         let file_span = self.file_span_samples();
         self.detail = Some(DetailLayer {
             frames: data.len() / bins,
@@ -166,6 +169,8 @@ impl WaterfallState {
             window_frac: ((bins * decim) as f64 / file_span) as f32,
             freq_lo: freq_center - half_band,
             freq_hi: freq_center + half_band,
+            trust_lo: (freq_center - half_trust).max(0.0),
+            trust_hi: (freq_center + half_trust).min(1.0),
         });
         self.last_key = None;
         self.data_epoch += 1;
@@ -215,14 +220,31 @@ impl WaterfallState {
         }
     }
 
-    /// Longest window that still leaves the visible span looking like a
-    /// spectrogram rather than a smear, capped by the configured FFT size.
-    pub(super) fn window_for(&self, visible_samples: u64, decim: usize) -> usize {
-        if self.auto_fft {
-            fitted_fft_size(visible_samples / decim.max(1) as u64, self.bins)
-        } else {
-            self.bins
+    /// Window for a re-analysis: short enough that the visible span still
+    /// looks like a spectrogram rather than a smear, long enough to give the
+    /// rows on screen bins to fill, and never above the configured size.
+    ///
+    /// `wanted_bins` is what this layer would need for the view's rows. A
+    /// shorter window buys time resolution with frequency resolution, and past
+    /// the point where the bins no longer fill the screen that is a bad trade:
+    /// the image gains columns it cannot show and loses detail it could have.
+    /// A deep time zoom used to come back with a 64-point window stretched
+    /// over eight hundred rows.
+    pub(super) fn window_for(&self, visible_samples: u64, decim: usize, wanted_bins: usize) -> usize {
+        if !self.auto_fft {
+            return self.bins;
         }
+        let per_window = visible_samples / decim.max(1) as u64;
+        let fitted = fitted_fft_size(per_window, self.bins);
+        let wanted = wanted_bins.clamp(1, self.bins);
+        fitted.max(longest_fft_size(per_window, wanted))
+    }
+
+    /// Bins a layer at this decimation needs for its share of the spectrum to
+    /// fill the rows on screen.
+    fn bins_for_rows(&self, out_h: usize, y_span: f64, decim: usize) -> usize {
+        let needed = out_h as f64 / (y_span.max(f64::MIN_POSITIVE) * decim as f64);
+        needed.ceil().clamp(1.0, usize::MAX as f64) as usize
     }
 
     /// Work out the slice, hop, window and decimation that would make the
@@ -252,7 +274,8 @@ impl WaterfallState {
         let mut decim = decim_for_span(y_span, MAX_DECIM).min(by_display);
 
         // ── Time: how long a window fits, and how often ─────────────
-        let mut fft_size = self.window_for(visible_samples, decim);
+        let mut fft_size =
+            self.window_for(visible_samples, decim, self.bins_for_rows(out_h, y_span, decim));
 
         // Decimating stretches the window over `decim` times as many original
         // samples. Once two of them no longer fit across the view there is
@@ -262,14 +285,15 @@ impl WaterfallState {
             && (fft_size as u64).saturating_mul(decim as u64).saturating_mul(2) > visible_samples
         {
             decim /= 2;
-            fft_size = self.window_for(visible_samples, decim);
+            fft_size =
+                self.window_for(visible_samples, decim, self.bins_for_rows(out_h, y_span, decim));
         }
 
         // If the shortened window hands the band back no more bins than the
         // base pass already had, the mixing and filtering would buy nothing.
         if fft_size.saturating_mul(decim) <= self.bins {
             decim = 1;
-            fft_size = self.window_for(visible_samples, 1);
+            fft_size = self.window_for(visible_samples, 1, self.bins_for_rows(out_h, y_span, 1));
         }
 
         let start_sample = (f0 * file_span) as u64;
@@ -296,11 +320,13 @@ impl WaterfallState {
             return None;
         }
 
-        // Centre the extracted band on the view, but keep it inside the
-        // spectrum: a band running off the edge would wrap around and show the
-        // opposite end of the capture folded into it.
-        let half_band = 0.5 / decim as f32;
-        let center = ((lo + hi) * 0.5).clamp(half_band, 1.0 - half_band);
+        // Centre the extracted band on the view, keeping the part of it the
+        // filter leaves flat inside the spectrum. Only that part is ever
+        // displayed, so a view hard against the edge of the band can still be
+        // resolved — clamping the whole decimated band inside the spectrum
+        // instead left the outermost slice of it stuck at base resolution.
+        let half_trust = (0.5 * trusted_band_frac(decim)).min(0.5);
+        let center = ((lo + hi) * 0.5).clamp(half_trust, 1.0 - half_trust);
 
         Some(DetailRequest {
             start_sample,
@@ -466,13 +492,32 @@ mod tests {
 
         w.view_x_start = 0.400;
         w.view_x_end = 0.402;
-        let deep = w.plan_detail(1000, bins).expect("deep zoom should plan");
+        let out_h = 800;
+        let deep = w.plan_detail(1000, out_h).expect("deep zoom should plan");
         assert!(deep.fft_size < bins, "window not shortened: {}", deep.fft_size);
-        let visible_samples = 0.002 * (2000.0 * 512.0);
+        let visible_samples = (0.002 * (2000.0 * 512.0)) as u64;
         assert!(
-            (deep.fft_size as f32) < visible_samples / 8.0,
+            deep.fft_size as u64 * 8 <= visible_samples,
             "{}-pt window still dominates {visible_samples} visible samples",
             deep.fft_size,
+        );
+        // ...but no shorter than that. The window is shortened to sharpen
+        // time, not to leave the rows on screen with nothing to draw: with 800
+        // rows wanting bins, the planner spends what the 8-window floor allows
+        // rather than the 16-window fit it would otherwise settle for.
+        assert!(
+            deep.fft_size > fitted_fft_size(visible_samples, bins),
+            "window shortened past what the display can show: {} bins over {out_h} rows",
+            deep.fft_size,
+        );
+
+        // A view with few rows has no use for those bins, and gets the sharper
+        // time axis instead.
+        let short_view = w.plan_detail(1000, 64).expect("deep zoom should plan");
+        assert!(
+            short_view.fft_size < deep.fft_size,
+            "{} bins for 64 rows is more than the view can show",
+            short_view.fft_size,
         );
 
         // With the toggle off, the configured size is honoured at any zoom.
@@ -510,6 +555,70 @@ mod tests {
         // ...and wide enough to hold it.
         let half = 0.5 / req.decim as f32;
         assert!(req.freq_center() - half <= lo && req.freq_center() + half >= hi);
+    }
+
+    /// A decimated layer, and the band it was asked for.
+    fn band_zoom(view_lo: f32, view_hi: f32) -> (WaterfallState, DetailRequest) {
+        let bins = 512;
+        let mut w = WaterfallState::new();
+        w.load_frames(test_frames(4000, bins), 128);
+        w.zoom_to(0.0, 1.0, view_lo, view_hi);
+
+        let req = w.plan_detail(1000, 800).expect("a frequency zoom should plan");
+        assert!(req.decim > 1, "no decimation planned for a 1/32 band");
+        let frames = (req.sample_count / req.hop as u64) as usize;
+        w.set_detail(
+            test_frames(frames, req.fft_size),
+            req.start_sample,
+            req.hop,
+            req.decim,
+            req.freq_center(),
+        );
+        (w, req)
+    }
+
+    #[test]
+    fn a_band_layer_does_not_claim_its_filter_skirt() {
+        // The decimator only keeps the middle of the band it extracts flat;
+        // the edges roll off by tens of dB. Treating the whole extracted band
+        // as usable let a frequency pan slide into the skirt, where every
+        // signal quietly faded out instead of the display asking for the band
+        // it had moved to.
+        let (mut w, req) = band_zoom(0.40, 0.40 + 1.0 / 32.0);
+        assert!(w.detail_covers_view(), "the layer should cover the view it was planned for");
+
+        let (band_lo, band_hi) = layer_band(&w);
+        let span = 1.0 / 32.0;
+        w.zoom_to(0.0, 1.0, band_hi - span, band_hi);
+        assert!(
+            !w.detail_covers_view(),
+            "the top of the extracted band ({band_lo}..{band_hi}) is the filter's skirt",
+        );
+        assert_eq!(w.pick_time_source(1000).bins, 512, "the skirt was drawn as data");
+        assert_ne!(
+            w.plan_detail(1000, 800),
+            Some(req),
+            "a view in the skirt should ask for the band it is now over",
+        );
+    }
+
+    #[test]
+    fn a_band_at_the_very_edge_of_the_spectrum_can_still_be_resolved() {
+        // The extracted band is centred on the view, and only the trusted part
+        // of it is ever shown — so the centre may sit close enough to the edge
+        // that the untrusted remainder hangs off it. Holding the whole band
+        // inside the spectrum instead left the outermost slice of every
+        // capture stuck at the base resolution.
+        let (w, _) = band_zoom(1.0 - 1.0 / 32.0, 1.0);
+        assert!(
+            w.detail_covers_view(),
+            "a zoom to the top of the spectrum went unresolved",
+        );
+        let src = w.pick_time_source(1000);
+        assert!(
+            src.freq_hi - src.freq_lo < 1.0,
+            "the whole-band base pass is still what's on screen",
+        );
     }
 
     #[test]

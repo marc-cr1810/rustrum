@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 # GUI framework (includes egui + wgpu backend)
 eframe = "0.31"
-egui_plot = "0.31"
 
 # FFT (complex-to-complex for IQ data)
 rustfft = "6"

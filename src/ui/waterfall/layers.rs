@@ -60,6 +60,11 @@ pub(super) struct DetailLayer {
     /// `1 / decim` of it, and so resolves that much finer.
     pub(super) freq_lo: f32,
     pub(super) freq_hi: f32,
+    /// The part of that band the decimator kept flat. Outside it the bins hold
+    /// the filter's skirt rather than the spectrum, so the layer only speaks
+    /// for this much of it, however many bins it has.
+    pub(super) trust_lo: f32,
+    pub(super) trust_hi: f32,
 }
 
 impl DetailLayer {
@@ -79,9 +84,12 @@ impl DetailLayer {
         self.frac_start <= x0 && self.reach() >= x1
     }
 
-    /// Whether the layer spans a band, given as fractions with 0 at -fs/2.
+    /// Whether the layer speaks for a band, given as fractions with 0 at
+    /// -fs/2. Only the trusted part counts: a view straddling the edge of a
+    /// decimated layer would show the filter rolling off as if the signals in
+    /// it had faded.
     pub(super) fn covers_band(&self, lo: f32, hi: f32) -> bool {
-        self.freq_lo <= lo + 1e-6 && self.freq_hi >= hi - 1e-6
+        self.trust_lo <= lo + 1e-6 && self.trust_hi >= hi - 1e-6
     }
 }
 

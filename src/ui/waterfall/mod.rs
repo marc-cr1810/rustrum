@@ -25,8 +25,11 @@ use std::time::Instant;
 
 use eframe::egui;
 
+use eframe::egui::emath::GuiRounding;
+
 use crate::colormap::Colormap;
 use crate::dsp::detect::DetectSettings;
+use crate::dsp::fft::min_analyzable_samples;
 use crate::dsp::spectrum::Spectrogram;
 use crate::ui::markers::MarkerState;
 use crate::ui::psd::TraceVisibility;
@@ -59,6 +62,27 @@ pub struct DetectView {
 /// Upper bound on the texture we upload, guarding against huge windows / DPI.
 /// The backend's own limit is honoured too, whichever is smaller.
 const MAX_TEX_DIM: usize = 4096;
+
+/// Narrowest view either axis will zoom to, as a fraction of the whole. Keeps
+/// a degenerate view — one with nothing in it — off the screen.
+const MIN_VIEW_SPAN: f32 = 1e-4;
+
+/// Order a range, hold it to at least `min` wide, and keep it inside 0..1.
+fn clamp_span(start: f32, end: f32, min: f32) -> (f32, f32) {
+    let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
+    let min = min.clamp(0.0, 1.0);
+    if hi - lo >= min {
+        // Wide enough already: it keeps the edges it was given, only sliding
+        // back inside the data if it hangs off an end.
+        let span = (hi - lo).min(1.0);
+        let start = lo.clamp(0.0, 1.0 - span);
+        (start, start + span)
+    } else {
+        // Too narrow to show anything: widened about its own middle.
+        let start = ((lo + hi) * 0.5 - min * 0.5).clamp(0.0, 1.0 - min);
+        (start, start + min)
+    }
+}
 
 /// Complete spectrogram display — entire file analyzed and rendered as a 2D image.
 ///
@@ -365,10 +389,17 @@ impl WaterfallState {
         let (response, painter) = ui.allocate_painter(available, egui::Sense::click_and_drag());
         let rect = response.rect;
 
+        // Snapped to whole physical pixels. The image is rendered at exactly
+        // the rect's pixel size, so a rect sitting on a half pixel — which any
+        // fractional display scaling produces — would have the GPU resample
+        // the whole spectrogram and soften every row and column of it.
+        let ppp = ui.ctx().pixels_per_point();
         let waterfall_rect = egui::Rect::from_min_size(
             egui::pos2(rect.min.x + left_margin, rect.min.y + top_margin),
             egui::vec2(waterfall_width, waterfall_height),
-        );
+        )
+        .round_to_pixels(ppp);
+        let (waterfall_width, waterfall_height) = (waterfall_rect.width(), waterfall_rect.height());
         let psd_rect = egui::Rect::from_min_size(
             egui::pos2(waterfall_rect.max.x + psd_gap, waterfall_rect.min.y),
             egui::vec2(psd_width, waterfall_height),
@@ -383,7 +414,6 @@ impl WaterfallState {
         markers.handle_input(&response, waterfall_rect, self);
 
         // ── Render the visible region at the widget's own pixel density ──
-        let ppp = ui.ctx().pixels_per_point();
         // Exceeding the backend's max texture side is a panic, so respect it.
         let max_dim = ui.ctx().input(|i| i.max_texture_side).clamp(1, MAX_TEX_DIM);
         let out_w = ((waterfall_width * ppp).round() as usize).clamp(1, max_dim);
@@ -739,70 +769,82 @@ impl WaterfallState {
         }
     }
 
+    /// Narrowest slice of the file worth putting on screen.
+    ///
+    /// Zooming past the point where the shortest window can still fit across
+    /// the view several times buys nothing: there is no analysis left to ask
+    /// for, so the image only gets larger and blurrier. The limit is in
+    /// samples, so a short capture can still be zoomed as far as it deserves.
+    fn min_x_span(&self) -> f32 {
+        let file_span = self.file_span_samples();
+        if file_span <= 0.0 {
+            return MIN_VIEW_SPAN;
+        }
+        ((min_analyzable_samples() as f64 / file_span) as f32).clamp(MIN_VIEW_SPAN, 1.0)
+    }
+
+    /// Install a view, held inside the data and no narrower than the analysis
+    /// behind it can resolve.
+    fn set_view(&mut self, x_start: f32, x_end: f32, y_start: f32, y_end: f32) {
+        let (x_start, x_end) = clamp_span(x_start, x_end, self.min_x_span());
+        let (y_start, y_end) = clamp_span(y_start, y_end, MIN_VIEW_SPAN);
+        self.view_x_start = x_start;
+        self.view_x_end = x_end;
+        self.view_y_start = y_start;
+        self.view_y_end = y_end;
+    }
+
     /// Handle scroll-to-zoom and drag-to-pan on the waterfall.
     fn handle_interaction(&mut self, response: &egui::Response, waterfall_rect: egui::Rect) {
-        // Scroll to zoom
-        let scroll = response.ctx.input(|i| i.raw_scroll_delta);
-        if scroll.y != 0.0
+        // Scroll to zoom, with shift and ctrl holding one axis still.
+        let (raw_scroll, shift, ctrl) = response.ctx.input(|i| {
+            (
+                i.raw_scroll_delta,
+                i.modifiers.shift,
+                i.modifiers.ctrl || i.modifiers.command,
+            )
+        });
+        // egui folds a wheel turned with shift held into horizontal scroll, so
+        // the gesture arrives on the other axis — reading only y lost the
+        // shift-zoom entirely.
+        let wheel = if shift { raw_scroll.x + raw_scroll.y } else { raw_scroll.y };
+
+        if wheel != 0.0
             && let Some(hover_pos) = response.hover_pos()
             && waterfall_rect.contains(hover_pos)
         {
-            {
-                {
-                    let shift = response.ctx.input(|i| i.modifiers.shift);
-                    let ctrl = response.ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            // Smooth exponential zoom factor based on scroll magnitude
+            let zoom_scale = (-wheel * 0.003).exp();
 
-                    // Smooth exponential zoom factor based on scroll magnitude
-                    let zoom_scale = (-scroll.y * 0.003).exp();
+            // Shift zooms time alone, ctrl frequency alone, as the controls say.
+            let zoom_x_factor = if ctrl { 1.0 } else { zoom_scale };
+            let zoom_y_factor = if shift { 1.0 } else { zoom_scale };
 
-                    let zoom_x_factor = if shift { 1.0 } else { zoom_scale };
-                    let zoom_y_factor = if ctrl { 1.0 } else { zoom_scale };
+            let cur_x_range = self.view_x_end - self.view_x_start;
+            let cur_y_range = self.view_y_end - self.view_y_start;
 
-                    let cur_x_range = self.view_x_end - self.view_x_start;
-                    let cur_y_range = self.view_y_end - self.view_y_start;
+            let new_x_range = (cur_x_range * zoom_x_factor).clamp(MIN_VIEW_SPAN, 1.0);
+            let new_y_range = (cur_y_range * zoom_y_factor).clamp(MIN_VIEW_SPAN, 1.0);
 
-                    let new_x_range = (cur_x_range * zoom_x_factor).clamp(0.0001, 1.0);
-                    let new_y_range = (cur_y_range * zoom_y_factor).clamp(0.0001, 1.0);
+            // Fractional position of hover cursor within visible rect
+            let frac_x =
+                ((hover_pos.x - waterfall_rect.min.x) / waterfall_rect.width()).clamp(0.0, 1.0);
+            let frac_y =
+                ((hover_pos.y - waterfall_rect.min.y) / waterfall_rect.height()).clamp(0.0, 1.0);
 
-                    // Fractional position of hover cursor within visible rect
-                    let frac_x = ((hover_pos.x - waterfall_rect.min.x) / waterfall_rect.width())
-                        .clamp(0.0, 1.0);
-                    let frac_y = ((hover_pos.y - waterfall_rect.min.y) / waterfall_rect.height())
-                        .clamp(0.0, 1.0);
+            // Data coordinate under cursor
+            let data_x = self.view_x_start + frac_x * cur_x_range;
+            let data_y = self.view_y_start + frac_y * cur_y_range;
 
-                    // Data coordinate under cursor
-                    let data_x = self.view_x_start + frac_x * cur_x_range;
-                    let data_y = self.view_y_start + frac_y * cur_y_range;
-
-                    // New view limits maintaining anchor at cursor position
-                    let mut new_x_start = data_x - frac_x * new_x_range;
-                    let mut new_x_end = new_x_start + new_x_range;
-
-                    if new_x_start < 0.0 {
-                        new_x_start = 0.0;
-                        new_x_end = (new_x_start + new_x_range).min(1.0);
-                    } else if new_x_end > 1.0 {
-                        new_x_end = 1.0;
-                        new_x_start = (new_x_end - new_x_range).max(0.0);
-                    }
-
-                    let mut new_y_start = data_y - frac_y * new_y_range;
-                    let mut new_y_end = new_y_start + new_y_range;
-
-                    if new_y_start < 0.0 {
-                        new_y_start = 0.0;
-                        new_y_end = (new_y_start + new_y_range).min(1.0);
-                    } else if new_y_end > 1.0 {
-                        new_y_end = 1.0;
-                        new_y_start = (new_y_end - new_y_range).max(0.0);
-                    }
-
-                    self.view_x_start = new_x_start;
-                    self.view_x_end = new_x_end;
-                    self.view_y_start = new_y_start;
-                    self.view_y_end = new_y_end;
-                }
-            }
+            // New view limits maintaining anchor at cursor position
+            let new_x_start = data_x - frac_x * new_x_range;
+            let new_y_start = data_y - frac_y * new_y_range;
+            self.set_view(
+                new_x_start,
+                new_x_start + new_x_range,
+                new_y_start,
+                new_y_start + new_y_range,
+            );
         }
 
         // Drag to pan. The right button is left alone: that is how a region
@@ -815,14 +857,9 @@ impl WaterfallState {
             let dx = -delta.x / waterfall_rect.width() * x_range;
             let dy = -delta.y / waterfall_rect.height() * y_range;
 
-            // Clamp pan to [0, 1]
-            let new_x_start = (self.view_x_start + dx).clamp(0.0, 1.0 - x_range);
-            let new_y_start = (self.view_y_start + dy).clamp(0.0, 1.0 - y_range);
-
-            self.view_x_end = new_x_start + x_range;
-            self.view_x_start = new_x_start;
-            self.view_y_end = new_y_start + y_range;
-            self.view_y_start = new_y_start;
+            let x_start = self.view_x_start + dx;
+            let y_start = self.view_y_start + dy;
+            self.set_view(x_start, x_start + x_range, y_start, y_start + y_range);
         }
 
         // Double-click to reset zoom
@@ -834,16 +871,8 @@ impl WaterfallState {
     /// Zoom the view onto a rectangle of the data, given as fractions of the
     /// file and of the spectrum.
     pub fn zoom_to(&mut self, x0: f32, x1: f32, band_lo: f32, band_hi: f32) {
-        // A degenerate rectangle would leave nothing on screen, so keep a
-        // sliver either way.
-        const MIN_SPAN: f32 = 1e-5;
-        let (x0, x1) = (x0.min(x1), x1.max(x0 + MIN_SPAN));
-        let (lo, hi) = (band_lo.min(band_hi), band_hi.max(band_lo + MIN_SPAN));
-
-        self.view_x_start = x0.clamp(0.0, 1.0);
-        self.view_x_end = x1.clamp(self.view_x_start + MIN_SPAN, 1.0);
-        self.view_y_start = (1.0 - hi).clamp(0.0, 1.0);
-        self.view_y_end = (1.0 - lo).clamp(self.view_y_start + MIN_SPAN, 1.0);
+        // The y axis runs downwards from +fs/2, so the bands swap over.
+        self.set_view(x0, x1, 1.0 - band_hi, 1.0 - band_lo);
     }
 
     /// Reset zoom and pan to show the whole file.
@@ -878,6 +907,149 @@ impl WaterfallState {
     #[allow(dead_code)]
     pub fn frame_count(&self) -> usize {
         self.num_frames
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::colormap;
+    use crate::ui::waterfall::fixtures::*;
+
+    const SCREEN: egui::Vec2 = egui::vec2(1200.0, 800.0);
+
+    fn waterfall() -> WaterfallState {
+        let mut w = WaterfallState::new();
+        // 2000 frames, 512 samples apart: a megabyte-ish capture.
+        w.load_frames(test_frames(2000, 64), TEST_HOP);
+        w
+    }
+
+    /// Run one frame of the real display with the given input events.
+    fn frame(ctx: &egui::Context, w: &mut WaterfallState, events: Vec<egui::Event>) {
+        let cmap = colormap::default_colormap();
+        let mut markers = MarkerState::default();
+        // The window reports which modifiers are held alongside the events, as
+        // winit does.
+        let modifiers = events
+            .iter()
+            .find_map(|e| match e {
+                egui::Event::MouseWheel { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), SCREEN)),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    w.draw(
+                        ui,
+                        cmap.as_ref(),
+                        &DisplayOptions {
+                            sample_rate: 2_400_000.0,
+                            center_freq: 915_000_000.0,
+                            psd: None,
+                            power: false,
+                            detect: None,
+                        },
+                        &mut markers,
+                    );
+                });
+        });
+    }
+
+    fn wheel(notches: f32, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, notches),
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn scrolling_zooms_both_axes_and_the_modifiers_hold_one_still() {
+        let ctx = egui::Context::default();
+        let mut w = waterfall();
+        let center = egui::pos2(600.0, 400.0);
+
+        // The pointer has to be over the display before a wheel event counts.
+        frame(&ctx, &mut w, vec![egui::Event::PointerMoved(center)]);
+        frame(&ctx, &mut w, vec![wheel(1.0, egui::Modifiers::default())]);
+        let (x, y) = w.view_span();
+        assert!(x < 1.0 && y < 1.0, "a plain scroll should zoom both axes: {x} x {y}");
+
+        // Shift: time alone, as the controls say. egui turns a shift-held
+        // wheel into horizontal scroll, which is what used to swallow this
+        // gesture whole.
+        w.reset_view();
+        frame(&ctx, &mut w, vec![wheel(1.0, egui::Modifiers::SHIFT)]);
+        let (x, y) = w.view_span();
+        assert!(x < 1.0, "shift-scroll did not zoom time");
+        assert_eq!(y, 1.0, "shift-scroll should leave frequency alone");
+
+        // Ctrl: frequency alone.
+        w.reset_view();
+        frame(&ctx, &mut w, vec![wheel(1.0, egui::Modifiers::CTRL)]);
+        let (x, y) = w.view_span();
+        assert_eq!(x, 1.0, "ctrl-scroll should leave time alone");
+        assert!(y < 1.0, "ctrl-scroll did not zoom frequency");
+
+        // Scrolling the other way zooms back out, all the way to the whole file.
+        for _ in 0..20 {
+            frame(&ctx, &mut w, vec![wheel(-4.0, egui::Modifiers::default())]);
+        }
+        assert_eq!(w.view_span(), (1.0, 1.0), "the view never came back out");
+    }
+
+    #[test]
+    fn zooming_stops_where_the_analysis_runs_out() {
+        // 2000 frames at a 512-sample hop is about a million samples, so the
+        // smallest analyzable slice is a thousandth of the file. Magnifying
+        // past that only enlarges the pixels.
+        let ctx = egui::Context::default();
+        let mut w = waterfall();
+        let limit = w.min_x_span();
+        assert!(limit > MIN_VIEW_SPAN, "a megabyte capture should bound the zoom");
+
+        frame(&ctx, &mut w, vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))]);
+        for _ in 0..50 {
+            frame(&ctx, &mut w, vec![wheel(4.0, egui::Modifiers::default())]);
+        }
+        let (x, y) = w.view_span();
+        assert!(
+            (x - limit).abs() < 1e-6,
+            "time zoomed to {x}, past the {limit} the analysis can describe",
+        );
+        assert!((y - MIN_VIEW_SPAN).abs() < 1e-6, "frequency zoomed to {y}");
+        assert!(w.view_x_start >= 0.0 && w.view_x_end <= 1.0);
+
+        // Jumping straight to a sliver — clicking a signal row — is held too.
+        w.zoom_to(0.5, 0.5000001, 0.25, 0.2500001);
+        let (x, y) = w.view_span();
+        assert!((x - limit).abs() < 1e-6, "zoom_to ignored the limit: {x}");
+        assert!((y - MIN_VIEW_SPAN).abs() < 1e-6, "zoom_to ignored the floor: {y}");
+    }
+
+    #[test]
+    fn a_span_is_ordered_held_to_a_minimum_and_kept_in_range() {
+        assert_eq!(clamp_span(0.2, 0.6, 0.01), (0.2, 0.6));
+        // Corners the wrong way round still give the region between them.
+        assert_eq!(clamp_span(0.6, 0.2, 0.01), (0.2, 0.6));
+        // A sliver is widened about its middle...
+        let (lo, hi) = clamp_span(0.5, 0.5, 0.1);
+        assert!((lo - 0.45).abs() < 1e-6 && (hi - 0.55).abs() < 1e-6);
+        // ...and pushed inside the data when it would hang off the end.
+        assert_eq!(clamp_span(0.99, 1.0, 0.1), (0.9, 1.0));
+        // A range reaching outside the data keeps its width and slides inside.
+        assert_eq!(clamp_span(-0.5, 0.0, 0.1), (0.0, 0.5));
+        assert_eq!(clamp_span(0.0, 1.0, 0.1), (0.0, 1.0));
+        assert_eq!(clamp_span(-1.0, 2.0, 0.1), (0.0, 1.0));
     }
 }
 

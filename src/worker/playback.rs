@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use num_complex::Complex;
 use rayon::prelude::*;
 
@@ -39,6 +39,9 @@ pub enum PlaybackCommand {
         fft_size: usize,
         window: WindowFunction,
         overlap: f32,
+        /// Identifies this load; a result the UI has since moved past is
+        /// dropped rather than displayed with the wrong geometry.
+        generation: u64,
     },
     /// Re-analyze one slice of the file, finer in time, frequency, or both.
     ///
@@ -77,6 +80,13 @@ pub struct ProcessedFile {
     pub total_samples: u64,
     /// Processing time (for status display).
     pub processing_time_ms: u64,
+    /// Window length these frames were analyzed with, and the samples between
+    /// consecutive frames. The display maps its time axis back to the file
+    /// with the hop, so it has to be the one the analysis actually used — not
+    /// whatever the toolbar says by the time the result lands.
+    pub fft_size: usize,
+    pub hop: usize,
+    pub generation: u64,
 }
 
 /// A finer re-analysis of part of the file, for a zoomed-in view.
@@ -93,9 +103,18 @@ pub struct ProcessedRange {
     pub generation: u64,
 }
 
+/// A load that could not be done at all, so the UI can stop waiting on it and
+/// say why instead of spinning for ever.
+pub struct FailedLoad {
+    pub path: PathBuf,
+    pub message: String,
+    pub generation: u64,
+}
+
 pub enum WorkerResult {
     File(ProcessedFile),
     Range(ProcessedRange),
+    Failed(FailedLoad),
 }
 
 /// Handle to the worker thread, held by the UI.
@@ -111,7 +130,12 @@ pub struct WorkerHandle {
 impl WorkerHandle {
     /// Spawn the worker thread.
     pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = bounded::<PlaybackCommand>(4);
+        // Commands are unbounded so the UI thread can never be made to wait on
+        // a worker that is mid-analysis: a handful of settings changed during
+        // a long load used to fill a bounded queue and freeze the window.
+        // Superseded work is cheap to drop, and the results carry the
+        // generation that says which of them still matter.
+        let (cmd_tx, cmd_rx) = unbounded::<PlaybackCommand>();
         let (result_tx, result_rx) = bounded::<WorkerResult>(4);
 
         let join_handle = thread::Builder::new()
@@ -154,11 +178,12 @@ fn worker_main(cmd_rx: Receiver<PlaybackCommand>, result_tx: Sender<WorkerResult
                 fft_size,
                 window,
                 overlap,
+                generation,
             }) => {
                 let start = Instant::now();
 
                 match process_entire_file(&path, format, fft_size, window, overlap) {
-                    Ok((frames, total_samples)) => {
+                    Ok((frames, total_samples, hop)) => {
                         let elapsed = start.elapsed().as_millis() as u64;
                         log::info!(
                             "Processed {} frames from {} in {}ms",
@@ -170,10 +195,18 @@ fn worker_main(cmd_rx: Receiver<PlaybackCommand>, result_tx: Sender<WorkerResult
                             frames,
                             total_samples,
                             processing_time_ms: elapsed,
+                            fft_size,
+                            hop,
+                            generation,
                         }));
                     }
                     Err(e) => {
                         log::error!("Failed to process file {}: {}", path.display(), e);
+                        let _ = result_tx.send(WorkerResult::Failed(FailedLoad {
+                            path,
+                            message: e.to_string(),
+                            generation,
+                        }));
                     }
                 }
             }
@@ -355,7 +388,7 @@ fn process_entire_file(
     fft_size: usize,
     window: WindowFunction,
     overlap: f32,
-) -> std::io::Result<(Spectrogram, u64)> {
+) -> std::io::Result<(Spectrogram, u64, usize)> {
     let mut reader = IqFileReader::open(path, format)?;
     let total_samples = reader.total_samples();
     let hop_size = (((1.0 - overlap) * fft_size as f32) as usize).max(1);
@@ -411,7 +444,7 @@ fn process_entire_file(
     // A short read leaves the tail of the buffer untouched; drop it.
     out.truncate(first_frame);
 
-    Ok((out, total_samples))
+    Ok((out, total_samples, hop_size))
 }
 
 #[cfg(test)]
@@ -510,6 +543,45 @@ mod tests {
                 "tone at bin {bin} reads {db:.2} dBFS, expected -6",
             );
         }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_comes_back_as_a_failure() {
+        // Logging it and sending nothing left the UI waiting on a result that
+        // was never coming, spinner and all.
+        let worker = WorkerHandle::spawn();
+        worker.send(PlaybackCommand::LoadAndProcess {
+            path: PathBuf::from("/nonexistent-rustrum-directory/capture.cf32"),
+            format: SampleFormat::Fc32,
+            sample_rate: 2_400_000.0,
+            fft_size: 256,
+            window: WindowFunction::Hann,
+            overlap: 0.5,
+            generation: 7,
+        });
+
+        let WorkerResult::Failed(failed) = worker.result_rx.recv().unwrap() else {
+            panic!("expected a failure, not a spectrogram");
+        };
+        assert_eq!(failed.generation, 7, "the UI could not tell which load failed");
+        assert!(!failed.message.is_empty(), "no reason given");
+    }
+
+    #[test]
+    fn the_whole_file_pass_reports_the_hop_it_used() {
+        // The display maps its time axis back to the file with this, so it has
+        // to be the analysis's own hop rather than one recomputed later from
+        // settings that may have moved on.
+        let path = write_capture("rustrum_hop_report.cf32", 8192, &[(0.1, 0.5)]);
+        let (frames, total, hop) =
+            process_entire_file(&path, SampleFormat::Fc32, 512, WindowFunction::Hann, 0.75)
+                .expect("analysis");
+
+        assert_eq!(hop, 128, "75% overlap on a 512-point window is a 128-sample hop");
+        assert_eq!(total, 8192);
+        assert_eq!(frames.frames(), (8192 - 512) / 128 + 1);
 
         let _ = std::fs::remove_file(&path);
     }

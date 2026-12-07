@@ -1,6 +1,7 @@
 mod app;
 mod colormap;
 mod dsp;
+mod settings;
 mod source;
 mod ui;
 mod worker;
@@ -17,7 +18,10 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_title("Rustrum — RF Spectrum Viewer"),
+            .with_title("Rustrum — RF Spectrum Viewer")
+            // Matches packaging/rustrum.desktop.in, so the desktop can pair the
+            // window with its launcher entry and show the right icon.
+            .with_app_id("rustrum"),
         ..Default::default()
     };
 

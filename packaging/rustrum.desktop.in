@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Rustrum
+GenericName=RF Spectrum Viewer
+Comment=Explore recorded IQ captures as a spectrogram
+Exec=@BIN@ %f
+TryExec=@BIN@
+Icon=rustrum
+Terminal=false
+Categories=Science;Engineering;
+Keywords=RF;SDR;IQ;spectrum;spectrogram;waterfall;radio;
+MimeType=application/x-iq-data;application/x-sigmf-data;
+StartupNotify=true
+StartupWMClass=rustrum

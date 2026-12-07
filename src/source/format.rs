@@ -21,6 +21,52 @@ pub enum SampleFormat {
     Fc64,
 }
 
+/// Extensions that name a sample format outright, and what they mean.
+///
+/// One table rather than a match arm, so the file dialog can offer exactly the
+/// extensions the loader understands instead of a hand-maintained subset of
+/// them — which is how `.sc16` and `.fc32` captures came to be hidden by the
+/// very filter meant to show IQ files.
+const FORMAT_EXTENSIONS: &[(&str, SampleFormat)] = &[
+    ("cu8", SampleFormat::Cu8),
+    ("u8", SampleFormat::Cu8),
+    ("rtl", SampleFormat::Cu8),
+    ("sc8", SampleFormat::Sc8),
+    ("c8", SampleFormat::Sc8),
+    ("ci8", SampleFormat::Sc8),
+    ("cs8", SampleFormat::Sc8),
+    ("sc16", SampleFormat::Sc16),
+    ("c16", SampleFormat::Sc16),
+    ("ci16", SampleFormat::Sc16),
+    ("cs16", SampleFormat::Sc16),
+    ("sc32", SampleFormat::Sc32),
+    ("c32", SampleFormat::Sc32),
+    ("ci32", SampleFormat::Sc32),
+    ("cs32", SampleFormat::Sc32),
+    ("fc32", SampleFormat::Fc32),
+    ("cf32", SampleFormat::Fc32),
+    ("f32", SampleFormat::Fc32),
+    ("float", SampleFormat::Fc32),
+    ("complex", SampleFormat::Fc32),
+    ("fc64", SampleFormat::Fc64),
+    ("cf64", SampleFormat::Fc64),
+    ("f64", SampleFormat::Fc64),
+    ("double", SampleFormat::Fc64),
+];
+
+/// Extensions that say "raw samples" without saying of what. The format then
+/// comes from a SigMF sidecar, a token in the filename, or the toolbar.
+const CONTAINER_EXTENSIONS: &[&str] = &["raw", "iq", "bin", "dat", "sigmf-data"];
+
+/// Every extension worth offering in a file dialog, format-naming ones first.
+pub fn iq_extensions() -> Vec<&'static str> {
+    FORMAT_EXTENSIONS
+        .iter()
+        .map(|(ext, _)| *ext)
+        .chain(CONTAINER_EXTENSIONS.iter().copied())
+        .collect()
+}
+
 impl SampleFormat {
     /// Bytes consumed per complex sample (I + Q pair).
     pub fn bytes_per_sample(self) -> usize {
@@ -65,14 +111,11 @@ impl SampleFormat {
         // 1. Check file extension
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_lowercase();
-            match ext_lower.as_str() {
-                "cu8" | "u8" | "rtl" => return Some(SampleFormat::Cu8),
-                "sc8" | "c8" | "ci8" | "cs8" => return Some(SampleFormat::Sc8),
-                "sc16" | "c16" | "ci16" | "cs16" => return Some(SampleFormat::Sc16),
-                "sc32" | "c32" | "ci32" | "cs32" => return Some(SampleFormat::Sc32),
-                "fc32" | "cf32" | "f32" | "float" | "complex" => return Some(SampleFormat::Fc32),
-                "fc64" | "cf64" | "f64" | "double" => return Some(SampleFormat::Fc64),
-                _ => {}
+            if let Some((_, format)) = FORMAT_EXTENSIONS
+                .iter()
+                .find(|(known, _)| *known == ext_lower)
+            {
+                return Some(*format);
             }
         }
 
@@ -251,5 +294,24 @@ mod tests {
         );
         assert_eq!(SampleFormat::from_path(Path::new("test_fc32.bin")), Some(SampleFormat::Fc32));
         assert_eq!(SampleFormat::from_path(Path::new("unknown_file")), None);
+    }
+
+    #[test]
+    fn the_dialog_offers_every_extension_the_loader_knows() {
+        // A filter narrower than the loader hides captures the app can open;
+        // `.sc16` and `.fc32` files were invisible in the picker for exactly
+        // that reason.
+        let offered = iq_extensions();
+        for ext in ["sc16", "fc32", "fc64", "cf64", "ci16", "u8", "rtl", "raw", "sigmf-data"] {
+            assert!(offered.contains(&ext), "{ext} is not offered by the file dialog");
+        }
+        for &(ext, _) in FORMAT_EXTENSIONS {
+            let name = format!("capture.{ext}");
+            assert!(
+                SampleFormat::from_path(std::path::Path::new(&name)).is_some(),
+                "{ext} is offered but not recognized",
+            );
+            assert!(offered.contains(&ext));
+        }
     }
 }

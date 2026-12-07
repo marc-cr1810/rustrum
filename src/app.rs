@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 
+use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use eframe::egui;
 
 use crate::colormap::{self, Colormap};
 use crate::dsp::fft::fitted_fft_size;
+use crate::settings::Settings;
 use crate::ui::markers::MarkerState;
 use crate::ui::toolbar::{self, ToolbarState};
 use crate::dsp::detect::DetectSettings;
@@ -20,6 +22,23 @@ struct SignalRow {
     /// Band and time extent, for zooming to it.
     band: (f32, f32),
     span: (f32, f32),
+}
+
+/// Take a file dialog's answer if it has one, letting go of the channel as
+/// soon as it has spoken. `None` while the user is still browsing, and also
+/// when they cancelled — either way there is nothing to open.
+fn take_dialog_answer(slot: &mut Option<Receiver<Option<PathBuf>>>) -> Option<PathBuf> {
+    let rx = slot.take()?;
+    match rx.try_recv() {
+        // Still browsing: keep waiting on it.
+        Err(TryRecvError::Empty) => {
+            *slot = Some(rx);
+            None
+        }
+        Ok(picked) => picked,
+        // The thread went away without answering.
+        Err(TryRecvError::Disconnected) => None,
+    }
 }
 
 /// Top-level application state.
@@ -67,15 +86,27 @@ pub struct RustrumApp {
     /// Set when the FFT size was fitted to the file, to say so in the status bar.
     auto_fft_note: Option<String>,
 
+    /// Window length the data on screen was analyzed with. Not the toolbar's
+    /// value: with auto-fitting on, a short capture is analyzed with less.
+    base_fft: usize,
+
     /// Status text as of the last load, before any live suffix is appended.
     base_status: String,
+
+    /// Preferences that outlive the session: where to open the file dialog.
+    settings: Settings,
+
+    /// A file dialog running on its own thread, and the answer when it comes.
+    file_dialog: Option<Receiver<Option<PathBuf>>>,
 }
 
 impl RustrumApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let toolbar = ToolbarState::default();
         Self {
             worker: WorkerHandle::spawn(),
-            toolbar: ToolbarState::default(),
+            base_fft: toolbar.fft_size,
+            toolbar,
             waterfall: WaterfallState::new(),
             markers: MarkerState::default(),
             detect_settings: DetectSettings::default(),
@@ -90,23 +121,63 @@ impl RustrumApp {
             data_generation: 0,
             auto_fft_note: None,
             base_status: String::new(),
+            settings: Settings::load(),
+            file_dialog: None,
         }
     }
 
-    /// Samples between consecutive frames at the current DSP settings.
-    fn hop_size(&self) -> usize {
-        (((1.0 - self.toolbar.overlap) * self.toolbar.fft_size as f32) as usize).max(1)
+    /// Put up the native file dialog, off the UI thread.
+    ///
+    /// The dialog is modal and blocking, and a file picker stays open for as
+    /// long as the user takes to find something. Run here, it stops the event
+    /// loop for all of that time and the desktop puts an "application is not
+    /// responding" notice over the top of it. On its own thread the window
+    /// keeps drawing, and the answer is collected the frame it arrives.
+    ///
+    /// The IQ filter offers every extension the loader can make sense of, and
+    /// the dialog starts in the directory the last capture came from — captures
+    /// live together, and the next one is nearly always beside the last.
+    fn open_file_dialog(&mut self, ctx: &egui::Context) {
+        // One at a time; the button is still live behind the dialog.
+        if self.file_dialog.is_some() {
+            return;
+        }
+        let start_dir = self
+            .settings
+            .last_dir
+            .clone()
+            .filter(|d| d.is_dir());
+        let (tx, rx) = bounded(1);
+        let ctx = ctx.clone();
+
+        let spawned = std::thread::Builder::new()
+            .name("rustrum-file-dialog".to_string())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("IQ captures", &crate::source::format::iq_extensions())
+                    .add_filter("All files", &["*"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let _ = tx.send(dialog.pick_file());
+                // The UI is idle while the dialog is up; wake it to collect.
+                ctx.request_repaint();
+            });
+
+        match spawned {
+            Ok(_) => self.file_dialog = Some(rx),
+            Err(e) => {
+                log::error!("could not open the file dialog: {e}");
+                self.status_msg = format!("Could not open the file dialog: {e}");
+            }
+        }
     }
 
-    /// Open a file using the native file dialog.
-    fn pick_file() -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter(
-                "IQ Files",
-                &["raw", "iq", "bin", "dat", "sigmf-data", "cf32", "cs16", "cs8", "cu8"],
-            )
-            .add_filter("All Files", &["*"])
-            .pick_file()
+    /// Take the dialog's answer, once the user has given one.
+    fn poll_file_dialog(&mut self) {
+        if let Some(path) = take_dialog_answer(&mut self.file_dialog) {
+            self.load_file(path);
+        }
     }
 
     /// Open a new file: pick up its metadata, size the FFT for it, and process.
@@ -126,9 +197,9 @@ impl RustrumApp {
         }
 
         self.parse_toolbar_values();
-        self.fit_fft_size_to_file(&path);
         self.markers.clear();
         self.selected_signal = None;
+        self.settings.remember_file(&path);
         self.start_processing(path);
     }
 
@@ -137,41 +208,41 @@ impl RustrumApp {
     /// Every column of the spectrogram is one window wide, so a window that is
     /// a sizeable fraction of the file smears the whole image: a 2048-point FFT
     /// over an 8.8k-sample capture yields 14 columns, each covering 23% of the
-    /// display. Only ever lowers the setting — a deliberate choice of a big FFT
-    /// on a long file is left alone, and changing the dropdown by hand sticks.
-    fn fit_fft_size_to_file(&mut self, path: &std::path::Path) {
+    /// display. Only ever lowers the chosen size, which stays as it is: the
+    /// dropdown is the ceiling, not a value this fitting may overwrite — a
+    /// short capture used to leave the setting lowered for every file opened
+    /// after it.
+    fn fitted_for_file(&mut self, path: &std::path::Path) -> usize {
+        let chosen = self.toolbar.fft_size;
         if !self.toolbar.auto_fft {
             self.auto_fft_note = None;
-            return;
+            return chosen;
         }
         let Ok(meta) = std::fs::metadata(path) else {
-            return;
+            return chosen;
         };
         let bytes_per_sample = self.toolbar.selected_format.bytes_per_sample() as u64;
         if bytes_per_sample == 0 {
-            return;
+            return chosen;
         }
         let total_samples = meta.len() / bytes_per_sample;
-        let fitted = fitted_fft_size(total_samples, self.toolbar.fft_size);
+        let fitted = fitted_fft_size(total_samples, chosen);
 
-        self.auto_fft_note = (fitted != self.toolbar.fft_size).then(|| {
-            format!("FFT set to {} for this capture length", fitted)
-        });
-        self.toolbar.fft_size = fitted;
+        self.auto_fft_note = (fitted != chosen)
+            .then(|| format!("FFT set to {} for this capture length", fitted));
+        fitted
     }
 
     /// Reprocess the current file (e.g. when FFT size or window changes).
     fn reprocess(&mut self) {
         if let Some(path) = self.current_file.clone() {
-            // Deliberately skips the FFT fitting: this path exists to honour a
-            // setting the user just chose.
-            self.auto_fft_note = None;
             self.start_processing(path);
         }
     }
 
     /// Hand the file to the worker with the current DSP settings.
     fn start_processing(&mut self, path: PathBuf) {
+        let fft_size = self.fitted_for_file(&path);
         self.data_generation += 1;
         self.status_msg = format!(
             "Processing: {} ...",
@@ -183,9 +254,10 @@ impl RustrumApp {
             path: path.clone(),
             format: self.toolbar.selected_format,
             sample_rate: self.sample_rate,
-            fft_size: self.toolbar.fft_size,
+            fft_size,
             window: self.toolbar.window_fn,
             overlap: self.toolbar.overlap,
+            generation: self.data_generation,
         });
 
         self.current_file = Some(path);
@@ -298,12 +370,17 @@ impl eframe::App for RustrumApp {
             self.theme_applied = true;
         }
 
+        self.poll_file_dialog();
+
         // Check for results from the worker
         while let Ok(result) = self.worker.result_rx.try_recv() {
             match result {
-                WorkerResult::File(file) => {
+                // A pass whose file or settings have since been replaced would
+                // be laid out against the wrong hop and window.
+                WorkerResult::File(file) if file.generation == self.data_generation => {
                     let num_frames = file.frames.frames();
-                    self.waterfall.load_frames(file.frames, self.hop_size());
+                    self.base_fft = file.fft_size;
+                    self.waterfall.load_frames(file.frames, file.hop);
                     self.processing = false;
                     self.status_msg = format!(
                         "{} frames | {} samples | {} | processed in {}ms",
@@ -316,7 +393,31 @@ impl eframe::App for RustrumApp {
                         self.status_msg = format!("{} | {}", self.status_msg, note);
                     }
                     self.base_status = self.status_msg.clone();
+
+                    // Nothing came back: a capture shorter than one window has
+                    // no spectrogram, and "0 frames" on its own reads like a
+                    // failure of the program rather than of the file.
+                    if num_frames == 0 {
+                        self.status_msg = format!(
+                            "{} samples is less than one {}-point window — nothing to analyze. \
+                             Check the sample format.",
+                            file.total_samples, file.fft_size,
+                        );
+                        self.base_status = String::new();
+                    }
                 }
+                WorkerResult::File(_) => {}
+                // Say so, rather than leaving the spinner turning for ever.
+                WorkerResult::Failed(failed) if failed.generation == self.data_generation => {
+                    self.processing = false;
+                    self.status_msg = format!(
+                        "Could not read {}: {}",
+                        failed.path.file_name().unwrap_or_default().to_string_lossy(),
+                        failed.message,
+                    );
+                    self.base_status = String::new();
+                }
+                WorkerResult::Failed(_) => {}
                 // Drop re-analyses that belong to a file we've since replaced.
                 WorkerResult::Range(range) if range.generation == self.data_generation => {
                     self.waterfall
@@ -345,7 +446,7 @@ impl eframe::App for RustrumApp {
             let active = self.waterfall.active_fft_size();
             let decim = self.waterfall.active_decim();
             let rbw = self.waterfall.active_bin_width() * self.sample_rate;
-            self.status_msg = if active != self.toolbar.fft_size || decim > 1 {
+            self.status_msg = if active != self.base_fft || decim > 1 {
                 let zoom = if decim > 1 {
                     format!(" x{decim} zoom")
                 } else {
@@ -406,7 +507,67 @@ impl eframe::App for RustrumApp {
         // Collect deferred actions
         let mut wants_open_file = false;
         let mut wants_dsp_change = false;
+        let mut wants_axes_change = false;
         let mut wants_colormap_change = false;
+
+        // ── Top toolbar ──────────────────────────────────────────────
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            let actions = toolbar::draw_toolbar(ui, &mut self.toolbar);
+            wants_open_file = actions.open_file;
+            wants_dsp_change = actions.dsp_changed;
+            wants_axes_change = actions.axes_changed;
+            wants_colormap_change = actions.colormap_changed;
+        });
+
+        // ── Bottom status bar ────────────────────────────────────────
+        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                // Controls first: the status text then truncates into whatever
+                // room is left instead of running underneath them.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Levels are dBFS: 0 dB is a full-scale complex sinusoid.
+                    ui.add(egui::DragValue::new(&mut self.waterfall.ceiling_db)
+                        .range(-200.0..=30.0)
+                        .suffix(" dB")
+                        .speed(0.5));
+                    ui.label("Ceil:");
+
+                    ui.add(egui::DragValue::new(&mut self.waterfall.floor_db)
+                        .range(-200.0..=30.0)
+                        .suffix(" dB")
+                        .speed(0.5));
+                    ui.label("Floor:");
+
+                    // Keep a usable span; dragging one past the other otherwise
+                    // collapses the whole image to a single color.
+                    if self.waterfall.ceiling_db < self.waterfall.floor_db + 1.0 {
+                        self.waterfall.ceiling_db = self.waterfall.floor_db + 1.0;
+                    }
+
+                    if ui.button("Auto").on_hover_text("Fit the dB range to the data").clicked() {
+                        self.waterfall.auto_range();
+                    }
+
+                    ui.add(egui::Slider::new(&mut self.waterfall.gamma, 0.4..=3.0)
+                        .logarithmic(true)
+                        .fixed_decimals(2))
+                        .on_hover_text("Contrast: < 1 lifts weak signals, > 1 darkens the noise floor");
+                    ui.label("Contrast:");
+
+                    if ui.button("Reset Zoom").clicked() {
+                        self.waterfall.reset_view();
+                    }
+
+                    ui.checkbox(&mut self.waterfall.show_grid, "Grid")
+                        .on_hover_text("Show axis grid lines over the spectrogram (G)");
+
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(&self.status_msg).truncate())
+                            .on_hover_text(&self.status_msg);
+                    });
+                });
+            });
+        });
 
         // ── Signals panel ────────────────────────────────────────────
         // Built from an owned snapshot so the panel can adjust the settings
@@ -521,64 +682,6 @@ impl eframe::App for RustrumApp {
             }
         }
 
-        // ── Top toolbar ──────────────────────────────────────────────
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            let actions = toolbar::draw_toolbar(ui, &mut self.toolbar);
-            wants_open_file = actions.open_file;
-            wants_dsp_change = actions.dsp_changed;
-            wants_colormap_change = actions.colormap_changed;
-        });
-
-        // ── Bottom status bar ────────────────────────────────────────
-        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                // Controls first: the status text then truncates into whatever
-                // room is left instead of running underneath them.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Levels are dBFS: 0 dB is a full-scale complex sinusoid.
-                    ui.add(egui::DragValue::new(&mut self.waterfall.ceiling_db)
-                        .range(-200.0..=30.0)
-                        .suffix(" dB")
-                        .speed(0.5));
-                    ui.label("Ceil:");
-
-                    ui.add(egui::DragValue::new(&mut self.waterfall.floor_db)
-                        .range(-200.0..=30.0)
-                        .suffix(" dB")
-                        .speed(0.5));
-                    ui.label("Floor:");
-
-                    // Keep a usable span; dragging one past the other otherwise
-                    // collapses the whole image to a single color.
-                    if self.waterfall.ceiling_db < self.waterfall.floor_db + 1.0 {
-                        self.waterfall.ceiling_db = self.waterfall.floor_db + 1.0;
-                    }
-
-                    if ui.button("Auto").on_hover_text("Fit the dB range to the data").clicked() {
-                        self.waterfall.auto_range();
-                    }
-
-                    ui.add(egui::Slider::new(&mut self.waterfall.gamma, 0.4..=3.0)
-                        .logarithmic(true)
-                        .fixed_decimals(2))
-                        .on_hover_text("Contrast: < 1 lifts weak signals, > 1 darkens the noise floor");
-                    ui.label("Contrast:");
-
-                    if ui.button("Reset Zoom").clicked() {
-                        self.waterfall.reset_view();
-                    }
-
-                    ui.checkbox(&mut self.waterfall.show_grid, "Grid")
-                        .on_hover_text("Show axis grid lines over the spectrogram (G)");
-
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(&self.status_msg).truncate())
-                            .on_hover_text(&self.status_msg);
-                    });
-                });
-            });
-        });
-
         // ── Central panel: full-window waterfall ─────────────────────
         let sample_rate = self.sample_rate;
         let center_freq = self.center_freq;
@@ -630,15 +733,18 @@ impl eframe::App for RustrumApp {
 
         // ── Apply deferred actions ───────────────────────────────────
 
-        if wants_open_file
-            && let Some(path) = Self::pick_file()
-        {
-            self.load_file(path);
+        if wants_open_file {
+            self.open_file_dialog(ctx);
         }
 
         if wants_dsp_change {
             self.parse_toolbar_values();
             self.reprocess();
+        } else if wants_axes_change {
+            // Nothing to re-analyze: the numbers only name the axes. The
+            // measurement readout is in hertz, though, so it has to be retaken.
+            self.parse_toolbar_values();
+            self.markers.invalidate_stats();
         }
 
         if wants_colormap_change {
@@ -667,6 +773,37 @@ mod tests {
     use crate::worker::{PlaybackCommand, WorkerHandle, WorkerResult};
 
     const FS: f64 = 2_400_000.0;
+
+    #[test]
+    fn the_file_dialog_is_waited_on_without_blocking() {
+        // The dialog runs on its own thread precisely so the UI thread never
+        // waits on the user: every state it can be in has to be answered
+        // immediately, and the channel let go of as soon as it has spoken.
+        let (tx, rx) = bounded::<Option<PathBuf>>(1);
+        let mut slot = Some(rx);
+
+        assert_eq!(take_dialog_answer(&mut slot), None, "an open dialog is not an answer");
+        assert!(slot.is_some(), "the dialog was dropped while still open");
+
+        let path = PathBuf::from("/tmp/rustrum_picked.cf32");
+        tx.send(Some(path.clone())).unwrap();
+        assert_eq!(take_dialog_answer(&mut slot), Some(path));
+        assert!(slot.is_none(), "the finished dialog was not let go of");
+
+        // Cancelled: nothing to open, and nothing left to wait on.
+        let (tx, rx) = bounded::<Option<PathBuf>>(1);
+        tx.send(None).unwrap();
+        let mut slot = Some(rx);
+        assert_eq!(take_dialog_answer(&mut slot), None);
+        assert!(slot.is_none());
+
+        // The thread died without answering.
+        let (tx, rx) = bounded::<Option<PathBuf>>(1);
+        drop(tx);
+        let mut slot = Some(rx);
+        assert_eq!(take_dialog_answer(&mut slot), None);
+        assert!(slot.is_none(), "a dead dialog would never be reopened");
+    }
 
     /// Two tones `spacing_hz` apart, written as a little-endian cf32 capture.
     fn two_tone_capture(name: &str, samples: usize, freq_hz: f64, spacing_hz: f64) -> PathBuf {
@@ -713,14 +850,15 @@ mod tests {
             fft_size,
             window: WindowFunction::Hann,
             overlap: 0.75,
+            generation: 1,
         });
         let WorkerResult::File(file) = worker.result_rx.recv().unwrap() else {
             panic!("expected the whole-file pass first");
         };
 
         let mut w = WaterfallState::new();
-        let hop = fft_size / 4;
-        w.load_frames(file.frames, hop);
+        assert_eq!(file.hop, fft_size / 4, "the worker should report the hop it used");
+        w.load_frames(file.frames, file.hop);
 
         // Zoom to 50 kHz around the tones, the whole capture in time.
         let band = 0.5 + tone_hz / FS;

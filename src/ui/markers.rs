@@ -69,6 +69,13 @@ impl MarkerState {
         self.stats_for = None;
     }
 
+    /// Force the next [`Self::refresh_stats`] to measure again, for a change
+    /// the cache key cannot see — the sample rate and centre frequency turn
+    /// bins into hertz, so the readout is wrong until it is retaken.
+    pub fn invalidate_stats(&mut self) {
+        self.stats_for = None;
+    }
+
     /// Place, drag and clear markers and selections.
     ///
     /// Left click drops M1 and shift-left drops M2, both snapping to the

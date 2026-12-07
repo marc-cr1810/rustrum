@@ -28,6 +28,21 @@ const STAGE_TAPS: usize = 63;
 /// at most one factor of two in resolution.
 const OVERSAMPLE: f64 = 1.6;
 
+/// Fraction of the full sample rate a `decim` extraction can be trusted over.
+///
+/// The decimated band is `1 / decim` of the rate, but only the flat middle of
+/// it — see [`OVERSAMPLE`] — is the signal as it was: the edges droop into the
+/// filter's transition region and collect whatever folded in from outside.
+/// The display uses this to decide where a layer actually applies, so a pan
+/// never drifts into the skirt and quietly dims everything in it.
+pub fn trusted_band_frac(decim: usize) -> f32 {
+    if decim <= 1 {
+        1.0
+    } else {
+        (1.0 / (decim as f64 * OVERSAMPLE)) as f32
+    }
+}
+
 /// Largest power-of-two decimation whose passband comfortably holds a band
 /// `span_frac` wide, expressed as a fraction of the full sample rate.
 ///
@@ -66,7 +81,11 @@ pub struct BandExtractor {
 impl BandExtractor {
     /// `shift` is in cycles per sample; `decim` is rounded down to a power of two.
     pub fn new(shift: f64, decim: usize) -> Self {
-        let decim = decim.max(1).next_power_of_two().min(decim.max(1));
+        // Rounded down for real: the cascade halves, so a factor of three
+        // would otherwise keep the claimed band while running no stages at
+        // all, and the display would stretch full-rate data across a
+        // third of the spectrum.
+        let decim = prev_power_of_two(decim.max(1));
         let taps = if decim > 1 {
             halfband_taps()
         } else {
@@ -166,6 +185,11 @@ impl BandExtractor {
         self.buf_a = src;
         &self.buf_a
     }
+}
+
+/// Largest power of two no greater than `n`, for `n >= 1`.
+fn prev_power_of_two(n: usize) -> usize {
+    1 << (usize::BITS - 1 - n.max(1).leading_zeros())
 }
 
 /// One halving stage: filter with `taps` and keep every second sample.
@@ -335,6 +359,43 @@ mod tests {
             .unwrap()
             .0;
         assert_eq!(peak, 0, "impulse response peaks {peak} samples late");
+    }
+
+    #[test]
+    fn an_awkward_decimation_is_rounded_down_rather_than_ignored() {
+        // The cascade only halves. A factor of three used to be kept as-is,
+        // which ran no stages: the caller got full-rate samples back while
+        // believing they covered a third of the band.
+        for (asked, expect) in [(1_usize, 1_u32), (2, 2), (3, 2), (7, 4), (9, 8), (64, 64)] {
+            let mut ext = BandExtractor::new(0.0, asked);
+            assert_eq!(
+                1_u32 << ext.stages(),
+                expect,
+                "decim {asked} ran {} halving stages",
+                ext.stages(),
+            );
+            let out_len = 64;
+            let input = tone(ext.input_len(out_len), 0.0);
+            assert_eq!(ext.process(&input, out_len).len(), out_len);
+        }
+    }
+
+    #[test]
+    fn the_trusted_band_is_the_flat_part_of_the_passband() {
+        // A tone at the edge of the trusted band must come through intact; one
+        // just outside it is in the skirt, which is why the display must not
+        // treat that part of a layer as showing what is there.
+        assert_eq!(trusted_band_frac(1), 1.0);
+        for &decim in &[2_usize, 8, 32] {
+            let trusted = trusted_band_frac(decim) as f64;
+            assert!(trusted < 1.0 / decim as f64, "trusted band is the whole decimated rate");
+
+            let mut ext = BandExtractor::new(0.0, decim);
+            let out_len = 512;
+            let input = tone(ext.input_len(out_len), trusted * 0.5);
+            let db = 20.0 * steady_amplitude(ext.process(&input, out_len)).log10();
+            assert!(db.abs() < 0.3, "decim {decim}: trusted edge is {db:.2} dB down");
+        }
     }
 
     #[test]

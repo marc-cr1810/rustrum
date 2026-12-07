@@ -25,21 +25,31 @@ pub(super) struct RenderKey {
 }
 
 impl WaterfallState {
-    /// Resample the visible region into `pixels` at `out_w` x `out_h`.
-    pub(super) fn render(&mut self, colormap: &dyn Colormap, out_w: usize, out_h: usize) {
+    /// Resample the visible region to `out_w` x `out_h`, handing back one row
+    /// of dB values at a time. `false` if there was nothing to draw.
+    ///
+    /// Two passes: the time axis is resampled into one spectrum per output
+    /// column, then the frequency axis is resampled into rows. What is on
+    /// screen and what an export writes out are the same numbers from the same
+    /// pass; the picture is only this with a colour looked up per value.
+    pub(super) fn for_each_row(
+        &mut self,
+        out_w: usize,
+        out_h: usize,
+        mut emit: impl FnMut(usize, &[f32]),
+    ) -> bool {
         if !self.has_data() || out_w == 0 || out_h == 0 {
-            return;
+            return false;
         }
-        // Borrow the scratch buffers out of `self` so the levels stay readable.
+        // Borrow the scratch buffer out of `self` so the levels stay readable.
         let mut col_buf = std::mem::take(&mut self.col_buf);
-        let mut pixels = std::mem::take(&mut self.pixels);
 
         // ── Pass 1: resample the time axis into per-column spectra ───────────
         // The bin count and the band they cover both come from whichever layer
         // we draw from: a zoomed-in detail layer may have been analyzed with a
         // shorter window, over a decimated slice of the spectrum.
         let (bins, src_lo, src_hi) = {
-            // Scoped so the borrow ends before the buffers are put back.
+            // Scoped so the borrow ends before the buffer is put back.
             let source = self.pick_time_source(out_w);
             let bins = source.bins;
             let lf = source.frames;
@@ -92,42 +102,33 @@ impl WaterfallState {
         self.active_bins = bins;
         self.active_band = src_hi - src_lo;
 
-        // ── Pass 2: resample the frequency axis and colorize ─────────────────
-        let shades = shade_table(colormap, self.gamma);
-        let range = self.ceiling_db - self.floor_db;
-        let inv_range = if range.abs() > 1e-6 { 1.0 / range } else { 0.0 };
-        let floor_db = self.floor_db;
-
-        pixels.clear();
-        pixels.resize(out_w * out_h * 4, 0);
-
+        // ── Pass 2: resample the frequency axis into rows ────────────────────
         let band_width = (src_hi - src_lo).max(f32::MIN_POSITIVE);
         let dy = (self.view_y_end - self.view_y_start) / out_h as f32;
         let bin_span = dy / band_width * bins as f32;
+        let mut row = vec![0.0_f32; out_w];
 
-        for row in 0..out_h {
+        for r in 0..out_h {
             // Image space y (0 = top) maps to the band fraction (1 - y), since
             // bin 0 is the bottom of the layer's band; that fraction then maps
             // into the layer's own bins, which may only span part of the
             // spectrum.
-            let bin_hi = (1.0 - (self.view_y_start + row as f32 * dy) - src_lo) / band_width
-                * bins as f32;
+            let bin_hi =
+                (1.0 - (self.view_y_start + r as f32 * dy) - src_lo) / band_width * bins as f32;
             let bin_lo = bin_hi - bin_span;
-            let out_row = &mut pixels[row * out_w * 4..(row + 1) * out_w * 4];
 
             if bin_span >= 1.0 {
                 let b0 = (bin_lo.max(0.0) as usize).min(bins - 1);
                 let b1 = (bin_hi.ceil().max(0.0) as usize).clamp(b0 + 1, bins);
                 let inv = 1.0 / (b1 - b0) as f32;
 
-                for col in 0..out_w {
+                for (col, out) in row.iter_mut().enumerate() {
                     let src = &col_buf[col * bins + b0..col * bins + b1];
                     let mut acc = 0.0;
                     for &v in src {
                         acc += v;
                     }
-                    let shade = shade_index(acc * inv, floor_db, inv_range);
-                    out_row[col * 4..col * 4 + 4].copy_from_slice(&shades[shade]);
+                    *out = acc * inv;
                 }
             } else {
                 let c = ((bin_lo + bin_hi) * 0.5 - 0.5).clamp(0.0, (bins - 1) as f32);
@@ -135,18 +136,46 @@ impl WaterfallState {
                 let b1 = (b0 + 1).min(bins - 1);
                 let t = c - b0 as f32;
 
-                for col in 0..out_w {
+                for (col, out) in row.iter_mut().enumerate() {
                     let base = col * bins;
-                    let v = col_buf[base + b0] + (col_buf[base + b1] - col_buf[base + b0]) * t;
-                    let shade = shade_index(v, floor_db, inv_range);
-                    out_row[col * 4..col * 4 + 4].copy_from_slice(&shades[shade]);
+                    *out = col_buf[base + b0] + (col_buf[base + b1] - col_buf[base + b0]) * t;
                 }
             }
+
+            emit(r, &row);
         }
 
         self.col_buf = col_buf;
+        true
+    }
+
+    /// Resample the visible region into `pixels` at `out_w` x `out_h`.
+    pub(super) fn render(&mut self, colormap: &dyn Colormap, out_w: usize, out_h: usize) {
+        if !self.has_data() || out_w == 0 || out_h == 0 {
+            return;
+        }
+        let shades = shade_table(colormap, self.gamma);
+        let range = self.ceiling_db - self.floor_db;
+        let inv_range = if range.abs() > 1e-6 { 1.0 / range } else { 0.0 };
+        let floor_db = self.floor_db;
+
+        // Borrowed out of `self` so the resampling pass can keep hold of it.
+        let mut pixels = std::mem::take(&mut self.pixels);
+        pixels.clear();
+        pixels.resize(out_w * out_h * 4, 0);
+
+        let drawn = self.for_each_row(out_w, out_h, |r, row| {
+            let out_row = &mut pixels[r * out_w * 4..(r + 1) * out_w * 4];
+            for (col, &v) in row.iter().enumerate() {
+                let shade = shade_index(v, floor_db, inv_range);
+                out_row[col * 4..col * 4 + 4].copy_from_slice(&shades[shade]);
+            }
+        });
+
         self.pixels = pixels;
-        self.tex_size = [out_w, out_h];
+        if drawn {
+            self.tex_size = [out_w, out_h];
+        }
     }
 
     /// Re-render and re-upload the texture if anything it depends on changed.

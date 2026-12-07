@@ -130,8 +130,9 @@ pub struct WaterfallState {
     /// Cached detections for the current view and settings.
     detect_cache: Option<(DetectKey, Detections)>,
 
-    /// Columns the last render was drawn at.
+    /// Size the last render was drawn at, in pixels.
     last_out_w: usize,
+    last_out_h: usize,
 
     /// Samples advanced per base frame. Anchors detail layers to the time axis.
     hop_base: usize,
@@ -197,6 +198,7 @@ impl WaterfallState {
             power_cache: None,
             detect_cache: None,
             last_out_w: 0,
+            last_out_h: 0,
             hop_base: 1,
             detail: None,
             detail_request: None,
@@ -309,6 +311,12 @@ impl WaterfallState {
         self.last_out_w.max(1)
     }
 
+    /// The pixel size of the image on screen, which is what "match the view"
+    /// in the export dialog means.
+    pub fn render_size(&self) -> (usize, usize) {
+        (self.last_out_w.max(1), self.last_out_h.max(1))
+    }
+
     /// Bumped whenever the analysis behind the display changes.
     pub fn data_epoch(&self) -> u64 {
         self.data_epoch
@@ -339,6 +347,38 @@ impl WaterfallState {
     /// Returns true if we have data to display.
     pub fn has_data(&self) -> bool {
         self.num_frames > 0 && self.bins > 0
+    }
+
+    /// Colour pixels for the current view at an arbitrary size, for export.
+    ///
+    /// Rendering at a size other than the widget's leaves the cached image at
+    /// that size, so the cache key is dropped and the next frame re-renders
+    /// for the screen.
+    pub fn snapshot_pixels(&mut self, colormap: &dyn Colormap, w: usize, h: usize) -> Vec<u8> {
+        self.render(colormap, w, h);
+        let out = self.pixels.clone();
+        self.last_key = None;
+        out
+    }
+
+    /// The dB values behind that picture, row-major from the top row.
+    pub fn snapshot_grid(&mut self, w: usize, h: usize) -> Vec<f32> {
+        let mut grid = Vec::with_capacity(w * h);
+        self.for_each_row(w, h, |_, row| grid.extend_from_slice(row));
+        self.last_key = None;
+        grid
+    }
+
+    /// `steps` colours from the ceiling down to the floor, gamma included —
+    /// the colour scale as the image uses it.
+    pub fn shade_ramp(&self, colormap: &dyn Colormap, steps: usize) -> Vec<[u8; 4]> {
+        let shades = shade_table(colormap, self.gamma);
+        (0..steps.max(2))
+            .map(|i| {
+                let t = 1.0 - i as f32 / (steps.max(2) - 1) as f32;
+                shades[(t * (SHADE_STEPS - 1) as f32) as usize]
+            })
+            .collect()
     }
 
     /// Draw the waterfall spectrogram.
@@ -419,6 +459,7 @@ impl WaterfallState {
         let out_w = ((waterfall_width * ppp).round() as usize).clamp(1, max_dim);
         let out_h = ((waterfall_height * ppp).round() as usize).clamp(1, max_dim);
         self.last_out_w = out_w;
+        self.last_out_h = out_h;
         self.update_detail_request(ui.ctx(), out_w, out_h);
         self.sync_texture(ui, colormap, out_w, out_h);
 

@@ -55,6 +55,8 @@ impl Default for ToolbarState {
 #[derive(Default)]
 pub struct ToolbarActions {
     pub open_file: bool,
+    /// Put up the export dialog for whatever is on screen.
+    pub export: bool,
     /// Something the analysis depends on changed: the file has to be re-run.
     pub dsp_changed: bool,
     /// Only the axis labels and readouts changed. The sample rate and centre
@@ -72,6 +74,13 @@ pub fn draw_toolbar(ui: &mut egui::Ui, state: &mut ToolbarState) -> ToolbarActio
         // ── File open button ─────────────────────────────
         if ui.button("📁 Open").clicked() {
             actions.open_file = true;
+        }
+        if ui
+            .button("Export")
+            .on_hover_text("Write the view out as a PNG, an SVG or a CSV of its values (E)")
+            .clicked()
+        {
+            actions.export = true;
         }
 
         ui.separator();

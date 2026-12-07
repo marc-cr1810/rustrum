@@ -17,6 +17,12 @@ pub struct Settings {
     /// single time.
     #[serde(default)]
     pub last_dir: Option<PathBuf>,
+
+    /// Directory the last export was written to. Kept apart from `last_dir`
+    /// because exports and captures rarely live together: figures go to a
+    /// report or a notes directory, captures stay where they were recorded.
+    #[serde(default)]
+    pub last_export_dir: Option<PathBuf>,
 }
 
 impl Settings {
@@ -35,32 +41,33 @@ impl Settings {
         if settings.last_dir.as_deref().is_some_and(|d| !d.is_dir()) {
             settings.last_dir = None;
         }
+        if settings.last_export_dir.as_deref().is_some_and(|d| !d.is_dir()) {
+            settings.last_export_dir = None;
+        }
         settings
     }
 
     /// Remember the directory a capture was opened from, and store it.
     pub fn remember_file(&mut self, file: &Path) {
-        let Some(dir) = file.parent().filter(|d| d.is_dir()) else {
+        let Some(dir) = absolute_parent(file) else {
             return;
         };
-        // Relative paths (a file named on the command line) would be
-        // meaningless next run; "" is the parent of a bare filename.
-        let dir = if dir.as_os_str().is_empty() {
-            match std::env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(_) => return,
-            }
-        } else {
-            match dir.canonicalize() {
-                Ok(abs) => abs,
-                Err(_) => dir.to_path_buf(),
-            }
-        };
-
         if self.last_dir.as_deref() == Some(dir.as_path()) {
             return;
         }
         self.last_dir = Some(dir);
+        self.save();
+    }
+
+    /// Remember where an export was written, and store it.
+    pub fn remember_export(&mut self, file: &Path) {
+        let Some(dir) = absolute_parent(file) else {
+            return;
+        };
+        if self.last_export_dir.as_deref() == Some(dir.as_path()) {
+            return;
+        }
+        self.last_export_dir = Some(dir);
         self.save();
     }
 
@@ -100,6 +107,19 @@ impl Settings {
     }
 }
 
+/// The directory a file sits in, as an absolute path worth storing.
+///
+/// Relative paths — a file named on the command line — would be meaningless
+/// next run, and "" is the parent of a bare filename.
+fn absolute_parent(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent().filter(|d| d.is_dir())?;
+    if dir.as_os_str().is_empty() {
+        std::env::current_dir().ok()
+    } else {
+        Some(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +142,27 @@ mod tests {
         assert!(settings.last_dir.is_none());
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn exports_and_captures_remember_their_directories_apart() {
+        let dir = std::env::temp_dir();
+        let capture = dir.join("rustrum_settings_capture.cf32");
+        std::fs::write(&capture, b"").unwrap();
+
+        let mut settings = Settings::default();
+        settings.remember_file(&capture);
+        // The export has not happened yet, so nothing is remembered for it.
+        assert!(settings.last_export_dir.is_none());
+
+        settings.remember_export(&dir.join("figures").join("view.png"));
+        // A directory that is not there is not worth storing either.
+        assert!(settings.last_export_dir.is_none());
+
+        settings.remember_export(&capture.with_extension("png"));
+        assert_eq!(settings.last_export_dir, settings.last_dir);
+
+        let _ = std::fs::remove_file(&capture);
     }
 
     #[test]

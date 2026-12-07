@@ -5,6 +5,7 @@ use eframe::egui;
 
 use crate::colormap::{self, Colormap};
 use crate::dsp::fft::fitted_fft_size;
+use crate::export::{self, ExportFormat, ExportOptions};
 use crate::settings::Settings;
 use crate::ui::markers::MarkerState;
 use crate::ui::toolbar::{self, ToolbarState};
@@ -24,21 +25,27 @@ struct SignalRow {
     span: (f32, f32),
 }
 
-/// Take a file dialog's answer if it has one, letting go of the channel as
-/// soon as it has spoken. `None` while the user is still browsing, and also
-/// when they cancelled — either way there is nothing to open.
-fn take_dialog_answer(slot: &mut Option<Receiver<Option<PathBuf>>>) -> Option<PathBuf> {
+/// Take a background thread's answer if it has one, letting go of the channel
+/// as soon as it has spoken. `None` means it is still working — or that it
+/// went away without answering, which is the same thing to act on.
+fn take_answer<T>(slot: &mut Option<Receiver<T>>) -> Option<T> {
     let rx = slot.take()?;
     match rx.try_recv() {
-        // Still browsing: keep waiting on it.
+        // Still working: keep waiting on it.
         Err(TryRecvError::Empty) => {
             *slot = Some(rx);
             None
         }
-        Ok(picked) => picked,
+        Ok(answer) => Some(answer),
         // The thread went away without answering.
         Err(TryRecvError::Disconnected) => None,
     }
+}
+
+/// A file dialog's answer: `None` while the user is still browsing, and also
+/// when they cancelled — either way there is nothing to act on.
+fn take_dialog_answer(slot: &mut Option<Receiver<Option<PathBuf>>>) -> Option<PathBuf> {
+    take_answer(slot).flatten()
 }
 
 /// Top-level application state.
@@ -98,10 +105,31 @@ pub struct RustrumApp {
 
     /// A file dialog running on its own thread, and the answer when it comes.
     file_dialog: Option<Receiver<Option<PathBuf>>>,
+
+    /// Whether the export dialog is up, and what it will write. The settings
+    /// outlive each opening: an export is usually one of a series.
+    export_open: bool,
+    export_options: ExportOptions,
+    /// Set once the size has been fitted to the view, which only happens the
+    /// first time: after that the size is the user's.
+    export_sized: bool,
+
+    /// A save dialog running on its own thread, and the export being encoded
+    /// and written on another. Neither touches the UI thread, because a
+    /// blocking portal dialog and a 4K PNG encode are both long enough for the
+    /// desktop to decide the window has hung.
+    export_dialog: Option<Receiver<Option<PathBuf>>>,
+    export_writer: Option<Receiver<Result<PathBuf, String>>>,
 }
 
 impl RustrumApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        Self::fresh()
+    }
+
+    /// The initial state, with no window behind it yet. Split out from
+    /// [`Self::new`] so the panels can be exercised without one.
+    fn fresh() -> Self {
         let toolbar = ToolbarState::default();
         Self {
             worker: WorkerHandle::spawn(),
@@ -123,6 +151,11 @@ impl RustrumApp {
             base_status: String::new(),
             settings: Settings::load(),
             file_dialog: None,
+            export_open: false,
+            export_options: ExportOptions::default(),
+            export_sized: false,
+            export_dialog: None,
+            export_writer: None,
         }
     }
 
@@ -177,6 +210,282 @@ impl RustrumApp {
     fn poll_file_dialog(&mut self) {
         if let Some(path) = take_dialog_answer(&mut self.file_dialog) {
             self.load_file(path);
+        }
+    }
+
+
+    /// Put up the export dialog, fitting the size to the view the first time.
+    ///
+    /// Matching the window is the usual intent, but doubling it is what makes
+    /// an export worth having: the figure is drawn again at that size rather
+    /// than scaled up, so twice the window is twice the detail, not the same
+    /// picture enlarged.
+    fn open_export_dialog(&mut self) {
+        if !self.export_sized {
+            let (w, h) = self.waterfall.render_size();
+            if w > 1 && h > 1 {
+                self.export_options.width = w * 2;
+                self.export_options.height = h * 2;
+                self.export_sized = true;
+            }
+        }
+        self.export_open = true;
+    }
+
+    /// A line naming the capture and the settings the picture was made with,
+    /// so a figure in a report still says what it is a figure of.
+    fn export_caption(&self) -> String {
+        let name = self
+            .current_file
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unsaved capture".to_string());
+        format!(
+            "{name}   {} span at {}   FFT {}   {}",
+            theme::format_frequency(self.sample_rate),
+            theme::format_frequency(self.center_freq),
+            self.waterfall.active_fft_size(),
+            self.colormap.name(),
+        )
+    }
+
+    /// Draw the export dialog. Returns true if the user asked to save.
+    fn draw_export_dialog(&mut self, ctx: &egui::Context) -> bool {
+        let mut save = false;
+        let mut open = self.export_open;
+        let has_data = self.waterfall.has_data();
+        let (view_w, view_h) = self.waterfall.render_size();
+
+        egui::Window::new("Export view")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let opts = &mut self.export_options;
+
+                ui.horizontal(|ui| {
+                    ui.label("Format:");
+                    for format in ExportFormat::all() {
+                        ui.selectable_value(&mut opts.format, *format, format.label());
+                    }
+                });
+                ui.label(egui::RichText::new(opts.format.description()).weak());
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                let is_data = opts.format.is_data();
+                ui.horizontal(|ui| {
+                    ui.label(if is_data { "Columns:" } else { "Width:" });
+                    ui.add(
+                        egui::DragValue::new(&mut opts.width)
+                            .range(export::MIN_SIDE..=export::MAX_SIDE)
+                            .speed(8.0),
+                    );
+                    ui.label(if is_data { "Rows:" } else { "Height:" });
+                    ui.add(
+                        egui::DragValue::new(&mut opts.height)
+                            .range(export::MIN_SIDE..=export::MAX_SIDE)
+                            .speed(8.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    for (label, factor) in [("Match view", 1), ("2x view", 2), ("4x view", 4)] {
+                        if ui
+                            .button(label)
+                            .on_hover_text(
+                                "The figure is drawn again at this size, so a larger \
+                                 export resolves more, not the same picture enlarged.",
+                            )
+                            .clicked()
+                        {
+                            opts.width = view_w * factor;
+                            opts.height = view_h * factor;
+                        }
+                    }
+                });
+
+                let fitted = opts.clamped();
+                let cells = fitted.width * fitted.height;
+                let note = if is_data {
+                    format!(
+                        "{} x {} = {:.1}M cells",
+                        fitted.width,
+                        fitted.height,
+                        cells as f64 / 1e6,
+                    )
+                } else {
+                    format!(
+                        "{} x {} = {:.1} megapixels",
+                        fitted.width,
+                        fitted.height,
+                        cells as f64 / 1e6,
+                    )
+                };
+                let note = if opts.is_oversized() {
+                    format!("{note}  (cut down to what can be produced)")
+                } else {
+                    note
+                };
+                ui.label(egui::RichText::new(note).weak());
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+
+                // None of the drawing options mean anything for a file of
+                // numbers, so they are shown greyed rather than hidden: the
+                // dialog keeps its shape as the format changes.
+                ui.add_enabled_ui(!is_data, |ui| {
+                    ui.checkbox(&mut opts.annotated, "Axes, labels and colour scale")
+                        .on_hover_text("Off, the file is the spectrogram and nothing else");
+                    ui.add_enabled_ui(opts.annotated, |ui| {
+                        ui.checkbox(&mut opts.strips, "PSD and power strips, as the view has them");
+                        ui.checkbox(&mut opts.caption, "Caption naming the capture and settings");
+                    });
+                    ui.checkbox(&mut opts.grid, "Grid lines over the image");
+                    ui.checkbox(&mut opts.overlays, "Detections, markers and the measured region");
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(has_data, egui::Button::new("Save..."))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.export_open = false;
+                    }
+                    if !has_data {
+                        ui.label(egui::RichText::new("Open a capture first").weak());
+                    }
+                });
+            });
+
+        // The window's own close button speaks through `open`; Cancel has
+        // already cleared the flag.
+        self.export_open &= open;
+        save
+    }
+
+    /// Put up the save dialog, off the UI thread for the same reason the open
+    /// dialog is: it is modal and blocks for as long as the user takes.
+    fn open_export_save_dialog(&mut self, ctx: &egui::Context) {
+        if self.export_dialog.is_some() {
+            return;
+        }
+        let format = self.export_options.format;
+        let name = export::suggested_name(self.current_file.as_deref(), format);
+        // Exports usually go where the last one went, and only failing that
+        // beside the capture.
+        let start_dir = self
+            .settings
+            .last_export_dir
+            .clone()
+            .or_else(|| self.settings.last_dir.clone())
+            .filter(|d| d.is_dir());
+
+        let (tx, rx) = bounded(1);
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rustrum-export-dialog".to_string())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter(format.label(), &[format.extension()])
+                    .set_file_name(name);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let _ = tx.send(dialog.save_file());
+                ctx.request_repaint();
+            });
+
+        match spawned {
+            Ok(_) => self.export_dialog = Some(rx),
+            Err(e) => {
+                log::error!("could not open the save dialog: {e}");
+                self.status_msg = format!("Could not open the save dialog: {e}");
+            }
+        }
+    }
+
+    /// Read the view out into a job. This is the part that needs the display
+    /// and the font atlas, so it has to happen here on the UI thread.
+    fn prepare_export(&mut self, ctx: &egui::Context) -> export::Job {
+        let caption = self.export_caption();
+        let opts = self.export_options.clone();
+        let mut scene = export::Scene {
+            waterfall: &mut self.waterfall,
+            colormap: self.colormap.as_ref(),
+            markers: &self.markers,
+            sample_rate: self.sample_rate,
+            center_freq: self.center_freq,
+            psd: self.toolbar.psd_visible.then_some(self.toolbar.traces),
+            power: self.toolbar.power_visible,
+            detect: self.toolbar.signals_visible.then_some(DetectView {
+                settings: self.detect_settings,
+                selected: self.selected_signal,
+            }),
+            caption,
+        };
+        export::prepare(&mut scene, &opts, ctx)
+    }
+
+    /// Encode and write the job on a thread of its own: compressing a few tens
+    /// of megapixels takes long enough to be felt as a freeze.
+    fn start_export_write(&mut self, ctx: &egui::Context, path: PathBuf, job: export::Job) {
+        let (tx, rx) = bounded(1);
+        let repaint = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rustrum-export".to_string())
+            .spawn(move || {
+                let result = export::finish(job, &path).map(|()| path);
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.export_writer = Some(rx);
+                self.status_msg = "Writing the export...".to_string();
+                self.base_status = String::new();
+            }
+            Err(e) => {
+                log::error!("could not start the export: {e}");
+                self.status_msg = format!("Could not start the export: {e}");
+            }
+        }
+    }
+
+    /// Collect whatever the save dialog and the writer have to say.
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        if let Some(path) = take_dialog_answer(&mut self.export_dialog) {
+            // A name typed over the suggestion can carry the wrong extension.
+            let path = export::with_extension(path, self.export_options.format);
+            let job = self.prepare_export(ctx);
+            self.export_open = false;
+            self.start_export_write(ctx, path, job);
+        }
+
+        if let Some(result) = take_answer(&mut self.export_writer) {
+            self.status_msg = match result {
+                Ok(path) => {
+                    self.settings.remember_export(&path);
+                    format!("Exported to {}", path.display())
+                }
+                Err(message) => {
+                    log::error!("{message}");
+                    format!("Export failed: {message}")
+                }
+            };
+            // The status bar rewrites itself from the load each frame; this
+            // has to survive that, so the baseline goes with it.
+            self.base_status = String::new();
         }
     }
 
@@ -371,6 +680,7 @@ impl eframe::App for RustrumApp {
         }
 
         self.poll_file_dialog();
+        self.poll_export(ctx);
 
         // Check for results from the worker
         while let Ok(result) = self.worker.result_rx.try_recv() {
@@ -491,6 +801,9 @@ impl eframe::App for RustrumApp {
             if key(egui::Key::D) {
                 self.toolbar.signals_visible = !self.toolbar.signals_visible;
             }
+            if key(egui::Key::E) {
+                self.open_export_dialog();
+            }
             if key(egui::Key::Escape) || key(egui::Key::Delete) {
                 self.markers.clear();
                 self.selected_signal = None;
@@ -506,6 +819,7 @@ impl eframe::App for RustrumApp {
 
         // Collect deferred actions
         let mut wants_open_file = false;
+        let mut wants_export = false;
         let mut wants_dsp_change = false;
         let mut wants_axes_change = false;
         let mut wants_colormap_change = false;
@@ -514,6 +828,7 @@ impl eframe::App for RustrumApp {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             let actions = toolbar::draw_toolbar(ui, &mut self.toolbar);
             wants_open_file = actions.open_file;
+            wants_export = actions.export;
             wants_dsp_change = actions.dsp_changed;
             wants_axes_change = actions.axes_changed;
             wants_colormap_change = actions.colormap_changed;
@@ -710,6 +1025,13 @@ impl eframe::App for RustrumApp {
             }
         });
 
+        // ── Export dialog ────────────────────────────────────────────
+        // Drawn last so it floats over the display rather than taking room
+        // from it, and only while the save dialog is not already up.
+        if self.export_open && self.draw_export_dialog(ctx) && self.export_dialog.is_none() {
+            self.open_export_save_dialog(ctx);
+        }
+
         // ── Re-analyze the visible range when zoomed past the base data ──
         if let Some(request) = self.waterfall.take_detail_request()
             && let Some(path) = self.current_file.clone()
@@ -735,6 +1057,10 @@ impl eframe::App for RustrumApp {
 
         if wants_open_file {
             self.open_file_dialog(ctx);
+        }
+
+        if wants_export {
+            self.open_export_dialog();
         }
 
         if wants_dsp_change {
@@ -773,6 +1099,87 @@ mod tests {
     use crate::worker::{PlaybackCommand, WorkerHandle, WorkerResult};
 
     const FS: f64 = 2_400_000.0;
+
+    /// A screen for the dialog to be laid out against.
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_export_dialog_lays_out_for_every_format_and_reports_what_it_will_produce() {
+        let ctx = egui::Context::default();
+        let mut app = RustrumApp::fresh();
+        app.export_open = true;
+        // A slipped digit in both boxes: the dialog has to say what will
+        // really be written rather than accept an impossible size.
+        app.export_options.width = 99_999;
+        app.export_options.height = 99_999;
+
+        for format in ExportFormat::all() {
+            app.export_options.format = *format;
+            // Both states of the switch that hides half the dialog.
+            for annotated in [true, false] {
+                app.export_options.annotated = annotated;
+                let mut asked_to_save = false;
+                let _ = ctx.run(screen(), |ctx| {
+                    asked_to_save = app.draw_export_dialog(ctx);
+                });
+                assert!(!asked_to_save, "nothing was clicked, so nothing should be saved");
+                assert!(app.export_open, "the dialog closed itself for {}", format.label());
+            }
+        }
+
+        assert!(app.export_options.is_oversized());
+        let fitted = app.export_options.clamped();
+        assert!(fitted.width * fitted.height <= export::MAX_PIXELS);
+    }
+
+    #[test]
+    fn an_export_prepared_from_the_live_view_writes_the_file_it_was_pointed_at() {
+        use crate::dsp::spectrum::Spectrogram;
+
+        let ctx = egui::Context::default();
+        // The font atlas only has glyphs in it once a pass has run, and the
+        // export draws its labels out of that atlas.
+        let _ = ctx.run(screen(), |_| {});
+
+        let mut app = RustrumApp::fresh();
+        let rows: Vec<Vec<f32>> = (0..200)
+            .map(|_| (0..64).map(|b| if b == 20 { -5.0 } else { -90.0 }).collect())
+            .collect();
+        app.waterfall.load_frames(Spectrogram::from_rows(rows), 128);
+
+        let dir = std::env::temp_dir();
+        for (format, typed) in [
+            (ExportFormat::Png, "rustrum_export_probe.png"),
+            (ExportFormat::Svg, "rustrum_export_probe.svg"),
+            // Named with the wrong extension, as typing over the suggestion
+            // in the save dialog does.
+            (ExportFormat::Csv, "rustrum_export_probe.png"),
+        ] {
+            app.export_options = ExportOptions {
+                format,
+                width: 320,
+                height: 200,
+                ..ExportOptions::default()
+            };
+            let job = app.prepare_export(&ctx);
+            let path = export::with_extension(dir.join(typed), format);
+            assert_eq!(path.extension().unwrap(), format.extension());
+
+            export::finish(job, &path).expect("the export should write");
+            let written = std::fs::metadata(&path).expect("no file was written").len();
+            assert!(written > 0, "{} came out empty", format.label());
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 
     #[test]
     fn the_file_dialog_is_waited_on_without_blocking() {

@@ -91,6 +91,36 @@ the analysis.
 | `P` | PSD strip |
 | `T` | Power strip |
 | `D` | Signals panel |
+| `E` | Export the view |
+
+## Exporting
+
+`Export` in the toolbar, or `E`, writes out whatever is on screen in one of
+three formats:
+
+- **PNG** — the figure as an image. It is drawn again at the size you ask for
+  rather than scaled up from the window, so exporting at twice the window
+  resolves twice as much; `Match view`, `2x view` and `4x view` set the size
+  from the display.
+- **SVG** — the ticks, labels, traces and boxes as vectors, with only the
+  spectrogram itself embedded as a raster, since that is pixels and nothing
+  else. The labels stay text, so the figure scales to any page and can be
+  relabelled in a drawing program.
+- **CSV** — the dB values the picture was drawn from, on the same grid: one
+  cell per pixel, the first column the frequency of the row and the header row
+  the time of the column. Rows run from the top of the view down.
+
+Four switches decide what goes around the image. *Axes, labels and colour
+scale* off gives the spectrogram alone, edge to edge, with no frame — the
+version to drop into a slide. *PSD and power strips* carries across whichever
+of them the view has. *Grid lines* draws the axis grid over the image whether
+or not it is on screen. *Detections, markers and the measured region* takes
+the overlays with it. A caption naming the capture, its span, centre frequency,
+FFT size and colormap can go under the figure, so a picture in a report still
+says what it is a picture of.
+
+The colours, dB range and contrast are the ones in use, and so is the zoom:
+an export is the view, not the whole capture.
 
 ## Sample formats
 
@@ -156,6 +186,8 @@ in it had faded.
 | `src/worker/` | The analysis thread and its commands |
 | `src/ui/waterfall/` | Display state, layer storage, the detail planner, the renderer |
 | `src/ui/` | Toolbar, strips, markers, theme |
+| `src/export/` | The figure the view is laid out as, and the PNG, SVG and CSV writers |
+| `packaging/` | Desktop entry, icon and MIME globs for `install.sh` |
 
 ## Tests
 

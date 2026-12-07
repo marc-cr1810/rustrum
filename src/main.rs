@@ -1,6 +1,7 @@
 mod app;
 mod colormap;
 mod dsp;
+mod export;
 mod settings;
 mod source;
 mod ui;

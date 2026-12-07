@@ -2955,6 +2955,7 @@ dependencies = [
  "env_logger",
  "log",
  "num-complex",
+ "png",
  "rayon",
  "rfd",
  "rustfft",
